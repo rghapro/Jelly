@@ -1,0 +1,174 @@
+import Foundation
+import JellyChartKit
+
+/// Per-musician stage display preferences persisted locally on the tablet.
+public struct MusicianViewSettings: Codable, Equatable, Sendable {
+    public var capo: Int = 0
+    public var notationMode: ChordNotationMode = .chords
+    public var displayMode: ChartDisplayMode = .chordsAndLyrics
+    public var accidentalPreference: AccidentalPreference = .auto
+    public var fontSize: Double = 18.0
+    public var twoColumnLayout: Bool = false
+    public var darkStageTheme: Bool = true
+    public var showAnnotations: Bool = true
+    public var skipSongsWithoutCharts: Bool = true
+    public var locallySkippedSongIds: Set<UUID> = []
+    public var autoLinkLookaheadBeats: Int = 0
+    public var columnOverridesBySongId: [UUID: [UUID: Int]] = [:]
+
+    private enum CodingKeys: String, CodingKey {
+        case capo
+        case notationMode
+        case displayMode
+        case accidentalPreference
+        case fontSize
+        case twoColumnLayout
+        case darkStageTheme
+        case showAnnotations
+        case skipSongsWithoutCharts
+        case locallySkippedSongIds
+        case autoLinkLookaheadBeats
+        case columnOverridesBySongId
+    }
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.capo = try c.decodeIfPresent(Int.self, forKey: .capo) ?? 0
+        self.notationMode = try c.decodeIfPresent(ChordNotationMode.self, forKey: .notationMode) ?? .chords
+        self.displayMode = try c.decodeIfPresent(ChartDisplayMode.self, forKey: .displayMode) ?? .chordsAndLyrics
+        self.accidentalPreference = try c.decodeIfPresent(AccidentalPreference.self, forKey: .accidentalPreference) ?? .auto
+        self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18.0
+        self.twoColumnLayout = try c.decodeIfPresent(Bool.self, forKey: .twoColumnLayout) ?? false
+        self.darkStageTheme = try c.decodeIfPresent(Bool.self, forKey: .darkStageTheme) ?? true
+        self.showAnnotations = try c.decodeIfPresent(Bool.self, forKey: .showAnnotations) ?? true
+        self.skipSongsWithoutCharts = try c.decodeIfPresent(Bool.self, forKey: .skipSongsWithoutCharts) ?? true
+        self.locallySkippedSongIds = try c.decodeIfPresent(Set<UUID>.self, forKey: .locallySkippedSongIds) ?? []
+        self.autoLinkLookaheadBeats = try c.decodeIfPresent(Int.self, forKey: .autoLinkLookaheadBeats) ?? 0
+        self.columnOverridesBySongId = try c.decodeIfPresent([UUID: [UUID: Int]].self, forKey: .columnOverridesBySongId) ?? [:]
+    }
+}
+
+/// Manages local caching of synced setlists, charts, PDFs, PencilKit drawings, and musician preferences.
+@MainActor
+public final class OfflineChartStore {
+    public static let shared = OfflineChartStore()
+
+    private let fileManager = FileManager.default
+    private let settingsKey = "Jelly_MusicianViewSettings"
+    private let lastHostKey = "Jelly_LastManualHost"
+    private let lastPortKey = "Jelly_LastManualPort"
+
+    private var rootDirectory: URL {
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        let dir = base.appendingPathComponent("JellyCache", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private var chartsDirectory: URL {
+        let dir = rootDirectory.appendingPathComponent("Charts", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private var drawingsDirectory: URL {
+        let dir = rootDirectory.appendingPathComponent("Drawings", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private init() {}
+
+    // MARK: - Musician Settings & Last Host
+
+    public func loadSettings() -> MusicianViewSettings {
+        guard let data = UserDefaults.standard.data(forKey: settingsKey),
+              let decoded = try? JSONDecoder().decode(MusicianViewSettings.self, from: data) else {
+            return MusicianViewSettings()
+        }
+        return decoded
+    }
+
+    public func saveSettings(_ settings: MusicianViewSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: settingsKey)
+        }
+    }
+
+    public func loadLastManualConnection() -> (host: String, port: UInt16) {
+        let host = UserDefaults.standard.string(forKey: lastHostKey) ?? ""
+        let rawPort = UserDefaults.standard.integer(forKey: lastPortKey)
+        let port: UInt16 = (rawPort > 0 && rawPort <= 65535) ? UInt16(rawPort) : 8085
+        return (host, port)
+    }
+
+    public func saveLastManualConnection(host: String, port: UInt16) {
+        UserDefaults.standard.set(host, forKey: lastHostKey)
+        UserDefaults.standard.set(Int(port), forKey: lastPortKey)
+    }
+
+    // MARK: - Setlist & Chart Cache
+
+    public func saveCachedSetlist(_ response: ChartSetlistResponse) {
+        let url = rootDirectory.appendingPathComponent("last_setlist.json")
+        if let data = try? JSONEncoder().encode(response) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func loadCachedSetlist() -> ChartSetlistResponse? {
+        let url = rootDirectory.appendingPathComponent("last_setlist.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(ChartSetlistResponse.self, from: data)
+    }
+
+    public func saveCachedChart(_ chart: SongChart, forSongId songId: UUID) {
+        let url = chartsDirectory.appendingPathComponent("\(songId.uuidString).jellychart")
+        if let data = try? JSONEncoder().encode(chart) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func loadCachedChart(forSongId songId: UUID, expectedRevisionHash: String? = nil) -> SongChart? {
+        let url = chartsDirectory.appendingPathComponent("\(songId.uuidString).jellychart")
+        guard let data = try? Data(contentsOf: url),
+              let chart = try? JSONDecoder().decode(SongChart.self, from: data) else {
+            return nil
+        }
+        if let expected = expectedRevisionHash, !expected.isEmpty, chart.revisionHash != expected {
+            return nil
+        }
+        return chart
+    }
+
+    public func saveCachedPDF(_ data: Data, forSongId songId: UUID) {
+        let url = chartsDirectory.appendingPathComponent("\(songId.uuidString).pdf")
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public func loadCachedPDF(forSongId songId: UUID) -> Data? {
+        let url = chartsDirectory.appendingPathComponent("\(songId.uuidString).pdf")
+        return try? Data(contentsOf: url)
+    }
+
+    // MARK: - PencilKit Drawings (per song)
+
+    public func saveDrawingData(_ data: Data, forSongId songId: UUID) {
+        let url = drawingsDirectory.appendingPathComponent("\(songId.uuidString).pkdrawing")
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public func loadDrawingData(forSongId songId: UUID) -> Data? {
+        let url = drawingsDirectory.appendingPathComponent("\(songId.uuidString).pkdrawing")
+        return try? Data(contentsOf: url)
+    }
+}

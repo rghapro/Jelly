@@ -1,0 +1,15 @@
+{
+  "originHash" : "321bfa0411e1e4748085acf6d957f9927b8e2307c96d79b37a38405ce63e5026",
+  "pins" : [
+    {
+      "identity" : "jellychartkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/rghapro/JellyChartKit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "704eaaf34a7cb84127f5e36d350e0a18349aaef6"
+      }
+    }
+  ],
+  "version" : 3
+}

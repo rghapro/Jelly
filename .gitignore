@@ -1,0 +1,8 @@
+.DS_Store
+DerivedData/
+xcuserdata/
+build/
+.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
