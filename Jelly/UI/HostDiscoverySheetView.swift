@@ -20,6 +20,11 @@ struct HostDiscoverySheetView: View {
                             ProgressView()
                             Text("Connecting to \(label)...")
                                 .font(.subheadline)
+                            Spacer()
+                            Button("Stop", role: .destructive) {
+                                syncClient.disconnect(clearReconnect: true)
+                            }
+                            .buttonStyle(.bordered)
                         }
                     }
                 case .error(let msg):
@@ -127,10 +132,10 @@ struct HostDiscoverySheetView: View {
                     .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                if syncClient.connectionState.isConnected {
+                if syncClient.connectionState.isConnected || syncClient.connectionState.isConnecting {
                     Section {
-                        Button("Disconnect", role: .destructive) {
-                            syncClient.disconnect()
+                        Button(syncClient.connectionState.isConnected ? "Disconnect" : "Stop Reconnecting", role: .destructive) {
+                            syncClient.disconnect(clearReconnect: true)
                             dismiss()
                         }
                     }

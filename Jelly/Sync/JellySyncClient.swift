@@ -15,6 +15,11 @@ public enum JellyConnectionState: Equatable, Sendable {
         return false
     }
 
+    public var isConnecting: Bool {
+        if case .connecting = self { return true }
+        return false
+    }
+
     public var statusLabel: String {
         switch self {
         case .disconnected: return "Offline"
@@ -26,12 +31,21 @@ public enum JellyConnectionState: Equatable, Sendable {
     }
 }
 
+public enum StageSource: Equatable, Sendable {
+    case live
+    case localSet(UUID)
+    case librarySong(UUID)
+    case cloudSet(UUID)
+}
+
 /// Isolated observable clock state so bar/beat updates only redraw the header pill.
 @MainActor
 public final class JellyTransportClock: ObservableObject {
     @Published public var isPlaying: Bool = false
     @Published public var bar: Int = 1
     @Published public var beat: Int = 1
+    @Published public var sectionBar: Int = 0
+    @Published public var sectionTotalBars: Int = 0
 
     public init() {}
 }
@@ -39,10 +53,27 @@ public final class JellyTransportClock: ObservableObject {
 /// Manages WebSocket + HTTP sync with PeanutButter and offline `.jellyset`/`.jellychart` loading.
 @MainActor
 public final class JellySyncClient: ObservableObject {
+    public let libraryStore = LibraryStore.shared
+    public let cloudSync = CloudFolderSyncManager.shared
+
+    private var loadedCloudBundles: [UUID: (
+        bundle: JellySetlistBundle,
+        pdfsBySongId: [UUID: Data],
+        variantPdfsById: [UUID: Data],
+        variantMusicXmlById: [UUID: Data]
+    )] = [:]
+
     @Published public private(set) var connectionState: JellyConnectionState = .disconnected
     @Published public private(set) var setlist: ChartSetlistResponse? = nil
+    @Published public private(set) var liveSessionSetlist: ChartSetlistResponse? = nil
+    @Published public private(set) var stageSource: StageSource = .live
     @Published public private(set) var chartsBySongId: [UUID: SongChart] = [:]
     @Published public private(set) var pdfsBySongId: [UUID: Data] = [:]
+    @Published public private(set) var musicXmlBySongId: [UUID: Data] = [:]
+    @Published public private(set) var variantChartsById: [UUID: SongChart] = [:]
+    @Published public private(set) var variantPdfsById: [UUID: Data] = [:]
+    @Published public private(set) var variantMusicXmlById: [UUID: Data] = [:]
+    @Published public private(set) var selectedVariantIdBySongId: [UUID: UUID] = [:]
 
     @Published public private(set) var liveSongIndex: Int = 0
     @Published public var viewedSongIndex: Int = 0
@@ -82,6 +113,8 @@ public final class JellySyncClient: ObservableObject {
     }
 
     private static let beatFallbackGraceSeconds: TimeInterval = 0.08
+    private static let reconnectTimeoutSeconds: TimeInterval = 60
+    private static let reconnectBackoffSeconds: [Double] = [2, 2, 3, 5, 5, 8]
 
     private let store = OfflineChartStore.shared
     private let session: URLSession = {
@@ -93,6 +126,7 @@ public final class JellySyncClient: ObservableObject {
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var resolveTask: Task<Void, Never>?
     private var cueDismissTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var clockAnchor: ClockAnchor?
@@ -105,11 +139,14 @@ public final class JellySyncClient: ObservableObject {
     private var targetDisplayName: String = "PeanutButter"
     private var activePasscode: String?
     private var shouldAutoReconnect: Bool = false
+    private var reconnectStartedAt: Date?
+    private var reconnectAttempt: Int = 0
 
     public init() {
         self.settings = OfflineChartStore.shared.loadSettings()
         if let cached = store.loadCachedSetlist() {
             self.setlist = cached
+            self.liveSessionSetlist = cached
             self.viewedSongIndex = max(0, min(cached.activeSongIndex, max(0, cached.songs.count - 1)))
             for song in cached.songs {
                 if let chart = store.loadCachedChart(forSongId: song.songId, expectedRevisionHash: song.chartRevisionHash) {
@@ -117,6 +154,20 @@ public final class JellySyncClient: ObservableObject {
                 }
                 if song.hasPdf, let pdf = store.loadCachedPDF(forSongId: song.songId) {
                     pdfsBySongId[song.songId] = pdf
+                }
+                if let xml = store.loadCachedMusicXml(forId: song.songId) {
+                    musicXmlBySongId[song.songId] = xml
+                }
+                for variant in song.chartVariants {
+                    if let vChart = store.loadCachedChart(forSongId: variant.id, expectedRevisionHash: variant.revisionHash) {
+                        variantChartsById[variant.id] = vChart
+                    }
+                    if variant.hasPdf, let vPdf = store.loadCachedPDF(forSongId: variant.id) {
+                        variantPdfsById[variant.id] = vPdf
+                    }
+                    if variant.hasMusicXml, let vXml = store.loadCachedMusicXml(forId: variant.id) {
+                        variantMusicXmlById[variant.id] = vXml
+                    }
                 }
             }
             applySongMetadataDefaults()
@@ -130,14 +181,148 @@ public final class JellySyncClient: ObservableObject {
         return songs[viewedSongIndex]
     }
 
+    public var availableSetlistPartNames: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for song in setlist?.songs ?? [] {
+            for variant in song.chartVariants where !variant.isDefault {
+                let trimmed = variant.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = trimmed.lowercased()
+                guard !trimmed.isEmpty, lower != "chord chart", !seen.contains(lower) else { continue }
+                seen.insert(lower)
+                result.append(trimmed)
+            }
+        }
+        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    public func setPreferredPart(_ partName: String?) {
+        let cleaned = partName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (cleaned?.isEmpty == false) ? cleaned : nil
+        settings.preferredPartName = normalized
+        settings.preferredInstrumentRole = nil
+        selectedVariantIdBySongId.removeAll()
+        if connectionState.isConnected,
+           let song = currentViewedSong,
+           let activeVar = activeVariant(for: song),
+           (!activeVar.isDefault || activeVar.hasMusicXml) {
+            Task {
+                await ensureVariantLoaded(songId: song.songId, variant: activeVar)
+            }
+        }
+    }
+
+    private static func inferredRole(forPartNameLower lower: String) -> ChartInstrumentRole? {
+        if let exact = ChartInstrumentRole.allCases.first(where: { $0.displayName.lowercased() == lower }) {
+            return exact
+        }
+        if lower.contains("violin") || lower.contains("viola") || lower.contains("cello") || lower.contains("strings") {
+            return .strings
+        }
+        if lower.contains("trumpet") || lower.contains("trombone") || lower.contains("horn") || lower.contains("tuba") || lower.contains("brass") {
+            return .brass
+        }
+        if lower.contains("piano") { return .piano }
+        if lower.contains("key") || lower.contains("synth") { return .keys }
+        if lower.contains("vocal") || lower.contains("choir") { return .vocals }
+        if lower.contains("acoustic") { return .acousticGuitar }
+        if lower.contains("electric") { return .electricGuitar }
+        if lower.contains("bass") { return .bass }
+        if lower.contains("drum") || lower.contains("percussion") { return .drums }
+        if lower.contains("lead") { return .leadSheet }
+        if lower.contains("chord") { return .chordChart }
+        return nil
+    }
+
+    public func activeVariant(for song: ChartSetlistSongSummary) -> ChartVariantSummary? {
+        if let chosen = selectedVariantIdBySongId[song.songId],
+           let found = song.chartVariants.first(where: { $0.id == chosen }) {
+            return found
+        }
+        if let rawPref = settings.preferredPartName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPref.isEmpty {
+            let prefLower = rawPref.lowercased()
+            if let exact = song.chartVariants.first(where: {
+                $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == prefLower
+            }) {
+                return exact
+            }
+            if let partial = song.chartVariants.first(where: {
+                let vName = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !vName.isEmpty && (vName.hasPrefix(prefLower) || vName.contains(prefLower) || prefLower.contains(vName))
+            }) {
+                return partial
+            }
+            if let mappedRole = Self.inferredRole(forPartNameLower: prefLower),
+               let roleMatch = song.chartVariants.first(where: { $0.instrumentRole == mappedRole }) {
+                return roleMatch
+            }
+        } else if let pref = settings.preferredInstrumentRole,
+                  let matched = song.chartVariants.first(where: { $0.instrumentRole == pref }) {
+            return matched
+        }
+        return song.chartVariants.first(where: \.isDefault) ?? song.chartVariants.first
+    }
+
+    public var currentViewedVariant: ChartVariantSummary? {
+        currentViewedSong.flatMap { activeVariant(for: $0) }
+    }
+
     public var currentViewedChart: SongChart? {
         guard let song = currentViewedSong else { return nil }
-        return chartsBySongId[song.songId]
+        return chart(for: song)
     }
 
     public var currentViewedPDF: Data? {
         guard let song = currentViewedSong else { return nil }
+        return pdfData(for: song)
+    }
+
+    public func chart(for song: ChartSetlistSongSummary) -> SongChart? {
+        if let v = activeVariant(for: song), let vc = variantChartsById[v.id] {
+            return vc
+        }
+        return chartsBySongId[song.songId]
+    }
+
+    public func pdfData(for song: ChartSetlistSongSummary) -> Data? {
+        if let v = activeVariant(for: song), let vp = variantPdfsById[v.id] {
+            return vp
+        }
         return pdfsBySongId[song.songId]
+    }
+
+    public var currentViewedMusicXml: Data? {
+        guard let song = currentViewedSong else { return nil }
+        return musicXmlData(for: song)
+    }
+
+    public var currentDrawingKey: String {
+        guard let song = currentViewedSong else { return "" }
+        return drawingKey(for: song)
+    }
+
+    public func musicXmlData(for song: ChartSetlistSongSummary) -> Data? {
+        if let v = activeVariant(for: song), let vm = variantMusicXmlById[v.id] {
+            return vm
+        }
+        return musicXmlBySongId[song.songId]
+    }
+
+    public func drawingKey(for song: ChartSetlistSongSummary) -> String {
+        if let v = activeVariant(for: song), !v.isDefault {
+            return "\(song.songId.uuidString)_\(v.id.uuidString)"
+        }
+        return song.songId.uuidString
+    }
+
+    public func selectVariant(_ variant: ChartVariantSummary, forSongId songId: UUID) {
+        selectedVariantIdBySongId[songId] = variant.id
+        if connectionState.isConnected {
+            Task {
+                await ensureVariantLoaded(songId: songId, variant: variant)
+            }
+        }
     }
 
     public static func formatBPM(_ bpm: Double) -> String {
@@ -163,7 +348,11 @@ public final class JellySyncClient: ObservableObject {
     }
 
     public func songHasChart(_ song: ChartSetlistSongSummary) -> Bool {
-        chartsBySongId[song.songId] != nil || song.chartRevisionHash != nil || song.hasPdf
+        chartsBySongId[song.songId] != nil
+            || musicXmlBySongId[song.songId] != nil
+            || song.chartRevisionHash != nil
+            || song.hasPdf
+            || !song.chartVariants.isEmpty
     }
 
     public func isSongSkipped(_ song: ChartSetlistSongSummary) -> Bool {
@@ -200,7 +389,7 @@ public final class JellySyncClient: ObservableObject {
     }
 
     private func syncViewedSongToLiveIfNeeded() {
-        guard isFollowingLive, let songs = setlist?.songs, !songs.isEmpty else { return }
+        guard stageSource == .live, isFollowingLive, let songs = setlist?.songs, !songs.isEmpty else { return }
         let targetIdx = resolveFollowedSongIndex(for: liveSongIndex)
         if viewedSongIndex != targetIdx {
             viewedSongIndex = targetIdx
@@ -215,17 +404,42 @@ public final class JellySyncClient: ObservableObject {
         }
     }
 
+    public var canReconnectLastHost: Bool {
+        !(targetHost ?? "").isEmpty || !store.loadLastManualConnection().host.isEmpty
+    }
+
+    public var lastKnownHostLabel: String {
+        if let host = targetHost, !host.isEmpty {
+            return targetDisplayName
+        }
+        return store.loadLastManualConnection().host
+    }
+
+    public func reconnectLastHost() {
+        if let host = targetHost, !host.isEmpty {
+            connect(host: host, port: targetPort, displayName: targetDisplayName, passcode: activePasscode)
+            return
+        }
+        let last = store.loadLastManualConnection()
+        if !last.host.isEmpty {
+            connect(host: last.host, port: last.port, displayName: last.host, passcode: activePasscode)
+        }
+    }
+
     public func connect(toDiscovered host: DiscoveredPeanutButterHost, passcode: String? = nil) {
+        disconnect(clearReconnect: true)
         connectionState = .connecting(host.name)
         print("[JellySync] Resolving Bonjour host '\(host.name)'...")
-        Task {
+        resolveTask = Task { [weak self] in
             do {
                 let resolved = try await BonjourHostBrowser.resolveHostAndPort(for: host.endpoint)
+                guard !Task.isCancelled, let self else { return }
                 print("[JellySync] Resolved '\(host.name)' -> \(resolved.host):\(resolved.port)")
-                connect(host: resolved.host, port: resolved.port, displayName: host.name, passcode: passcode)
+                self.connect(host: resolved.host, port: resolved.port, displayName: host.name, passcode: passcode)
             } catch {
+                guard !Task.isCancelled, let self else { return }
                 print("[JellySync] Failed to resolve '\(host.name)': \(error.localizedDescription)")
-                connectionState = .error("Could not resolve \(host.name): \(error.localizedDescription)")
+                self.connectionState = .error("Could not resolve \(host.name): \(error.localizedDescription)")
             }
         }
     }
@@ -243,6 +457,8 @@ public final class JellySyncClient: ObservableObject {
         targetDisplayName = displayName ?? cleanHost
         activePasscode = passcode
         shouldAutoReconnect = true
+        reconnectStartedAt = nil
+        reconnectAttempt = 0
         store.saveLastManualConnection(host: cleanHost, port: port)
 
         openWebSocket(host: cleanHost, port: port, passcode: passcode)
@@ -258,8 +474,12 @@ public final class JellySyncClient: ObservableObject {
         stopLocalClock()
         if clearReconnect {
             shouldAutoReconnect = false
+            resolveTask?.cancel()
+            resolveTask = nil
             reconnectTask?.cancel()
             reconnectTask = nil
+            reconnectStartedAt = nil
+            reconnectAttempt = 0
         }
         receiveTask?.cancel()
         receiveTask = nil
@@ -288,6 +508,12 @@ public final class JellySyncClient: ObservableObject {
 
     public func returnToLive() {
         predictiveNextSongId = nil
+        if stageSource != .live {
+            stageSource = .live
+            if let live = liveSessionSetlist {
+                self.setlist = live
+            }
+        }
         isFollowingLive = true
         viewedSongIndex = resolveFollowedSongIndex(for: liveSongIndex)
         if viewedSongIndex != liveSongIndex {
@@ -298,6 +524,195 @@ public final class JellySyncClient: ObservableObject {
             stopLocalClock()
         }
         applySongMetadataDefaults()
+    }
+
+    // MARK: - Library & Custom Sets
+
+    public func openLibrarySong(_ entry: LibrarySongEntry) {
+        predictiveNextSongId = nil
+        stopLocalClock()
+        isFollowingLive = false
+        stageSource = .librarySong(entry.id)
+        let built = libraryStore.makeSingleSongResponse(for: entry)
+        self.setlist = built.response
+        for (id, chart) in built.charts { self.chartsBySongId[id] = chart }
+        for (id, pdf) in built.pdfs { self.pdfsBySongId[id] = pdf }
+        for (id, xml) in built.musicXmls { self.musicXmlBySongId[id] = xml }
+        self.viewedSongIndex = 0
+        self.activeSectionId = nil
+        self.nextSectionId = nil
+        self.enqueuedSectionId = nil
+        self.enqueuedSectionName = nil
+        libraryStore.markOpened(entry.id)
+        applySongMetadataDefaults()
+    }
+
+    public func openLocalSetlist(_ localSetlist: LocalSetlist, initialIndex: Int = 0) {
+        predictiveNextSongId = nil
+        stopLocalClock()
+        isFollowingLive = false
+        stageSource = .localSet(localSetlist.id)
+        let built = libraryStore.makeSetlistResponse(for: localSetlist)
+        self.setlist = built.response
+        for (id, chart) in built.charts { self.chartsBySongId[id] = chart }
+        for (id, pdf) in built.pdfs { self.pdfsBySongId[id] = pdf }
+        for (id, xml) in built.musicXmls { self.musicXmlBySongId[id] = xml }
+        let maxIdx = max(0, built.response.songs.count - 1)
+        self.viewedSongIndex = max(0, min(initialIndex, maxIdx))
+        self.activeSectionId = nil
+        self.nextSectionId = nil
+        self.enqueuedSectionId = nil
+        self.enqueuedSectionName = nil
+        applySongMetadataDefaults()
+    }
+
+    public func openCloudSetlist(_ entry: JellyCloudSetlistIndexEntry, initialIndex: Int = 0) async throws {
+        let loaded: (
+            bundle: JellySetlistBundle,
+            pdfsBySongId: [UUID: Data],
+            variantPdfsById: [UUID: Data],
+            variantMusicXmlById: [UUID: Data]
+        )
+        if initialIndex > 0, let cached = loadedCloudBundles[entry.setlistId] {
+            loaded = cached
+        } else {
+            loaded = try await cloudSync.loadCloudSetlistBundle(entry)
+            loadedCloudBundles[entry.setlistId] = loaded
+        }
+
+        predictiveNextSongId = nil
+        stopLocalClock()
+        isFollowingLive = false
+        stageSource = .cloudSet(entry.setlistId)
+
+        let response = ChartSetlistResponse(
+            setlistId: loaded.bundle.setlistId,
+            setlistName: loaded.bundle.setlistName,
+            activeSongIndex: 0,
+            songs: loaded.bundle.songs
+        )
+        self.setlist = response
+        for (key, chart) in loaded.bundle.charts {
+            if let uuid = UUID(uuidString: key) {
+                self.chartsBySongId[uuid] = chart
+            }
+        }
+        for (id, pdf) in loaded.pdfsBySongId {
+            self.pdfsBySongId[id] = pdf
+        }
+        if let vCharts = loaded.bundle.variantCharts {
+            for (key, chart) in vCharts {
+                if let uuid = UUID(uuidString: key) {
+                    self.variantChartsById[uuid] = chart
+                }
+            }
+        }
+        if let vXmls = loaded.bundle.variantMusicXml {
+            for (key, xmlStr) in vXmls {
+                if let uuid = UUID(uuidString: key),
+                   let data = xmlStr.data(using: .utf8) {
+                    self.variantMusicXmlById[uuid] = data
+                }
+            }
+        }
+        for (id, pdf) in loaded.variantPdfsById {
+            self.variantPdfsById[id] = pdf
+        }
+        for (id, xml) in loaded.variantMusicXmlById {
+            self.variantMusicXmlById[id] = xml
+        }
+        let maxIdx = max(0, response.songs.count - 1)
+        self.viewedSongIndex = max(0, min(initialIndex, maxIdx))
+        self.activeSectionId = nil
+        self.nextSectionId = nil
+        self.enqueuedSectionId = nil
+        self.enqueuedSectionName = nil
+        applySongMetadataDefaults()
+    }
+
+    public func selectCloudSetSong(setlistId: UUID, at index: Int) {
+        guard case .cloudSet(let openId) = stageSource, openId == setlistId else { return }
+        selectSong(at: index)
+    }
+
+    @discardableResult
+    public func saveCloudSetCopyToMySets(_ entry: JellyCloudSetlistIndexEntry) async throws -> LocalSetlist {
+        let loaded = try await cloudSync.loadCloudSetlistBundle(entry)
+        loadedCloudBundles[entry.setlistId] = loaded
+        var songIds: [UUID] = []
+        for summary in loaded.bundle.songs {
+            if let chart = loaded.bundle.charts[summary.songId.uuidString] {
+                let saved = libraryStore.upsertSong(
+                    from: summary,
+                    chart: chart,
+                    pdfData: loaded.pdfsBySongId[summary.songId],
+                    source: .cloudSync
+                )
+                songIds.append(saved.id)
+            }
+        }
+        return libraryStore.createSetlist(name: entry.setlistName, songIds: songIds)
+    }
+
+    @discardableResult
+    public func saveLiveSongToLibrary(_ summary: ChartSetlistSongSummary) -> LibrarySongEntry? {
+        guard let chart = chartsBySongId[summary.songId] else { return nil }
+        return libraryStore.upsertSong(
+            from: summary,
+            chart: chart,
+            pdfData: pdfsBySongId[summary.songId],
+            source: .peanutButterSync
+        )
+    }
+
+    @discardableResult
+    public func saveLiveSetToLibrary() -> LocalSetlist? {
+        guard let sourceSet = liveSessionSetlist ?? setlist else { return nil }
+        var songIds: [UUID] = []
+        for summary in sourceSet.songs {
+            if let entry = saveLiveSongToLibrary(summary) {
+                songIds.append(entry.id)
+            }
+        }
+        guard !songIds.isEmpty else { return nil }
+        return libraryStore.createSetlist(name: sourceSet.setlistName, songIds: songIds)
+    }
+
+    public func importFilesToLibrary(from urls: [URL]) throws {
+        var lastSetlist: LocalSetlist?
+        var lastSong: LibrarySongEntry?
+        for url in urls {
+            let result = try libraryStore.importFile(from: url)
+            if let s = result.setlist { lastSetlist = s }
+            if let song = result.songs.last { lastSong = song }
+        }
+        if let lastSetlist {
+            openLocalSetlist(lastSetlist)
+        } else if let lastSong {
+            openLibrarySong(lastSong)
+        }
+    }
+
+    public func clearLiveCache() {
+        guard !connectionState.isConnected else { return }
+        predictiveNextSongId = nil
+        stopLocalClock()
+        store.clearCachedSetlistAndCharts()
+        liveSessionSetlist = nil
+        if stageSource == .live {
+            setlist = nil
+            chartsBySongId = [:]
+            pdfsBySongId = [:]
+            liveSongIndex = 0
+            viewedSongIndex = 0
+            activeSectionId = nil
+            nextSectionId = nil
+            enqueuedSectionId = nil
+            enqueuedSectionName = nil
+            liveKey = ""
+            liveBPM = 0
+            liveTimeSignature = "4/4"
+        }
     }
 
     public func loadDemoChart() {
@@ -517,6 +932,8 @@ public final class JellySyncClient: ObservableObject {
         if let welcome = try? JSONDecoder().decode(ChartServerWelcome.self, from: data),
            welcome.type == "welcome" {
             print("[JellySync] Connected! Welcome from '\(welcome.hostName)'")
+            reconnectStartedAt = nil
+            reconnectAttempt = 0
             connectionState = .connected(hostName: welcome.hostName)
             isFollowingLive = true
             Task {
@@ -565,6 +982,11 @@ public final class JellySyncClient: ObservableObject {
             }
             Task {
                 await ensureChartLoaded(songId: songId, revisionHash: revHash, hasPdfHint: nil)
+                if let song = (liveSessionSetlist?.songs ?? setlist?.songs)?.first(where: { $0.songId == songId }),
+                   let activeVar = activeVariant(for: song),
+                   (!activeVar.isDefault || activeVar.hasMusicXml) {
+                    await ensureVariantLoaded(songId: songId, variant: activeVar)
+                }
                 syncViewedSongToLiveIfNeeded()
             }
         case .sectionStarted(let songId, let sectionId, _, _, _):
@@ -574,6 +996,7 @@ public final class JellySyncClient: ObservableObject {
                     enqueuedSectionId = nil
                     enqueuedSectionName = nil
                 }
+                updateSectionBarProgress()
             }
         case .sectionNext(let songId, let sectionId, _, _):
             if isFollowingLive, currentViewedSong?.songId == songId {
@@ -648,6 +1071,7 @@ public final class JellySyncClient: ObservableObject {
             }
             if transportClock.bar != b { transportClock.bar = b }
             if transportClock.beat != bt { transportClock.beat = bt }
+            updateSectionBarProgress()
             if playing {
                 let effectiveBPM = liveBPM > 20 ? liveBPM : (currentViewedSong?.bpm ?? 120)
                 clockAnchor = ClockAnchor(
@@ -678,11 +1102,42 @@ public final class JellySyncClient: ObservableObject {
             connectionState = .error(error.localizedDescription)
             return
         }
-        connectionState = .connecting("\(targetDisplayName) (reconnecting)")
+        if reconnectStartedAt == nil {
+            reconnectStartedAt = Date()
+        }
+        let startedAt = reconnectStartedAt ?? Date()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if elapsed >= Self.reconnectTimeoutSeconds {
+            print("[JellySync] Reconnect timed out after \(Int(Self.reconnectTimeoutSeconds))s; switching to offline.")
+            shouldAutoReconnect = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectStartedAt = nil
+            reconnectAttempt = 0
+            connectionState = .disconnected
+            return
+        }
+
+        let rawDelay = Self.reconnectBackoffSeconds[min(reconnectAttempt, Self.reconnectBackoffSeconds.count - 1)]
+        let delay = min(rawDelay, max(0.5, Self.reconnectTimeoutSeconds - elapsed))
+        reconnectAttempt += 1
+        let remaining = max(1, Int((Self.reconnectTimeoutSeconds - elapsed).rounded()))
+        connectionState = .connecting("\(targetDisplayName) (reconnecting, \(remaining)s)")
+
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self, self.shouldAutoReconnect else { return }
+            let currentElapsed = Date().timeIntervalSince(self.reconnectStartedAt ?? Date())
+            if currentElapsed >= Self.reconnectTimeoutSeconds {
+                print("[JellySync] Reconnect timed out after \(Int(Self.reconnectTimeoutSeconds))s; switching to offline.")
+                self.shouldAutoReconnect = false
+                self.reconnectTask = nil
+                self.reconnectStartedAt = nil
+                self.reconnectAttempt = 0
+                self.connectionState = .disconnected
+                return
+            }
             self.openWebSocket(host: host, port: self.targetPort, passcode: self.activePasscode)
         }
     }
@@ -705,11 +1160,16 @@ public final class JellySyncClient: ObservableObject {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
             let decoded = try JSONDecoder().decode(ChartSetlistResponse.self, from: data)
-            self.setlist = decoded
+            self.liveSessionSetlist = decoded
+            if stageSource == .live {
+                self.setlist = decoded
+            }
             self.liveSongIndex = decoded.activeSongIndex
             syncViewedSongToLiveIfNeeded()
             store.saveCachedSetlist(decoded)
-            applySongMetadataDefaults()
+            if stageSource == .live {
+                applySongMetadataDefaults()
+            }
 
             for song in decoded.songs {
                 await ensureChartLoaded(
@@ -717,6 +1177,10 @@ public final class JellySyncClient: ObservableObject {
                     revisionHash: song.chartRevisionHash,
                     hasPdfHint: song.hasPdf
                 )
+                if let activeVar = activeVariant(for: song),
+                   (!activeVar.isDefault || activeVar.hasMusicXml) {
+                    await ensureVariantLoaded(songId: song.songId, variant: activeVar)
+                }
             }
             syncViewedSongToLiveIfNeeded()
         } catch {
@@ -729,9 +1193,16 @@ public final class JellySyncClient: ObservableObject {
             chartsBySongId[songId] = cached
             if cached.sourceFormat == .pdf, let cachedPdf = store.loadCachedPDF(forSongId: songId) {
                 pdfsBySongId[songId] = cachedPdf
+                autoSaveToLibraryIfNeeded(songId: songId, chart: cached, pdfData: cachedPdf)
+                return
+            }
+            if cached.sourceFormat == .musicXml, let cachedXml = store.loadCachedMusicXml(forId: songId) {
+                musicXmlBySongId[songId] = cachedXml
+                autoSaveToLibraryIfNeeded(songId: songId, chart: cached, pdfData: nil, musicXmlData: cachedXml)
                 return
             }
             if cached.sourceFormat == .structured {
+                autoSaveToLibraryIfNeeded(songId: songId, chart: cached, pdfData: nil)
                 return
             }
         }
@@ -748,9 +1219,71 @@ public final class JellySyncClient: ObservableObject {
 
             if chart.sourceFormat == .pdf {
                 await fetchPDF(songId: songId)
+            } else if chart.sourceFormat == .musicXml {
+                await fetchMusicXml(songId: songId)
+            } else {
+                autoSaveToLibraryIfNeeded(songId: songId, chart: chart, pdfData: nil)
             }
         } catch {
             // Ignore transient chart fetch errors
+        }
+    }
+
+    private func fetchMusicXml(songId: UUID) async {
+        guard let req = makeHTTPRequest(path: "/api/charts/song/\(songId.uuidString)/musicxml") else { return }
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            musicXmlBySongId[songId] = data
+            store.saveCachedMusicXml(data, forId: songId)
+            if let chart = chartsBySongId[songId] {
+                autoSaveToLibraryIfNeeded(songId: songId, chart: chart, pdfData: nil, musicXmlData: data)
+            }
+        } catch {
+            // Ignore transient MusicXML fetch errors
+        }
+    }
+
+    private func ensureVariantLoaded(songId: UUID, variant: ChartVariantSummary) async {
+        if let cached = store.loadCachedChart(forSongId: variant.id, expectedRevisionHash: variant.revisionHash) {
+            variantChartsById[variant.id] = cached
+            let hasPdf = !variant.hasPdf || store.loadCachedPDF(forSongId: variant.id) != nil
+            let hasXml = !variant.hasMusicXml || store.loadCachedMusicXml(forId: variant.id) != nil
+            if let pdf = store.loadCachedPDF(forSongId: variant.id) {
+                variantPdfsById[variant.id] = pdf
+            }
+            if let xml = store.loadCachedMusicXml(forId: variant.id) {
+                variantMusicXmlById[variant.id] = xml
+            }
+            if hasPdf && hasXml {
+                return
+            }
+        }
+
+        guard let req = makeHTTPRequest(path: "/api/charts/song/\(songId.uuidString)/variant/\(variant.id.uuidString)") else { return }
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            let chart = try JSONDecoder().decode(SongChart.self, from: data)
+            variantChartsById[variant.id] = chart
+            store.saveCachedChart(chart, forSongId: variant.id)
+
+            if variant.hasPdf, let pdfReq = makeHTTPRequest(path: "/api/charts/song/\(songId.uuidString)/variant/\(variant.id.uuidString)/pdf") {
+                if let (pdfData, pdfResp) = try? await session.data(for: pdfReq),
+                   (pdfResp as? HTTPURLResponse)?.statusCode == 200 {
+                    variantPdfsById[variant.id] = pdfData
+                    store.saveCachedPDF(pdfData, forSongId: variant.id)
+                }
+            }
+            if variant.hasMusicXml, let xmlReq = makeHTTPRequest(path: "/api/charts/song/\(songId.uuidString)/variant/\(variant.id.uuidString)/musicxml") {
+                if let (xmlData, xmlResp) = try? await session.data(for: xmlReq),
+                   (xmlResp as? HTTPURLResponse)?.statusCode == 200 {
+                    variantMusicXmlById[variant.id] = xmlData
+                    store.saveCachedMusicXml(xmlData, forId: variant.id)
+                }
+            }
+        } catch {
+            // Ignore transient variant fetch errors
         }
     }
 
@@ -761,9 +1294,20 @@ public final class JellySyncClient: ObservableObject {
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
             pdfsBySongId[songId] = data
             store.saveCachedPDF(data, forSongId: songId)
+            if let chart = chartsBySongId[songId] {
+                autoSaveToLibraryIfNeeded(songId: songId, chart: chart, pdfData: data)
+            }
         } catch {
             // Ignore transient PDF fetch errors
         }
+    }
+
+    private func autoSaveToLibraryIfNeeded(songId: UUID, chart: SongChart, pdfData: Data?, musicXmlData: Data? = nil) {
+        guard settings.autoSaveSyncedChartsToLibrary else { return }
+        guard let summary = (liveSessionSetlist?.songs ?? setlist?.songs)?.first(where: { $0.songId == songId }) else {
+            return
+        }
+        libraryStore.upsertSong(from: summary, chart: chart, pdfData: pdfData, musicXmlData: musicXmlData, source: .peanutButterSync)
     }
 
     private func applySongMetadataDefaults() {
@@ -794,6 +1338,37 @@ public final class JellySyncClient: ObservableObject {
         clockTask?.cancel()
         clockTask = nil
         clockAnchor = nil
+        if transportClock.sectionBar != 0 { transportClock.sectionBar = 0 }
+        if transportClock.sectionTotalBars != 0 { transportClock.sectionTotalBars = 0 }
+    }
+
+    private func updateSectionBarProgress() {
+        guard transportClock.isPlaying,
+              isFollowingLive,
+              stageSource == .live,
+              let song = currentViewedSong,
+              let secId = activeSectionId,
+              let sec = song.sections.first(where: { $0.id == secId }),
+              let start = sec.startTime,
+              let end = sec.endTime,
+              end > start else {
+            if transportClock.sectionBar != 0 { transportClock.sectionBar = 0 }
+            if transportClock.sectionTotalBars != 0 { transportClock.sectionTotalBars = 0 }
+            return
+        }
+
+        let bpm = liveBPM > 20 ? liveBPM : (song.bpm > 20 ? song.bpm : 120)
+        let tsNum = max(1, liveTimeSignatureNumerator)
+        let tsDen = max(1, liveTimeSignatureDenominator)
+        let barSec = (60.0 / bpm) * (4.0 / Double(tsDen)) * Double(tsNum)
+        guard barSec > 0 else { return }
+
+        let sectionStartBar = Int((start / barSec).rounded()) + 1
+        let totalBars = max(1, Int(((end - start) / barSec).rounded()))
+        let currentSecBar = max(1, min(totalBars, transportClock.bar - sectionStartBar + 1))
+
+        if transportClock.sectionBar != currentSecBar { transportClock.sectionBar = currentSecBar }
+        if transportClock.sectionTotalBars != totalBars { transportClock.sectionTotalBars = totalBars }
     }
 
     private func seamlessTransitionTriggerTime(for song: ChartSetlistSongSummary, bpm: Double) -> TimeInterval? {
@@ -869,6 +1444,7 @@ public final class JellySyncClient: ObservableObject {
                 let newBeat = (totalZeroBasedBeat % anchor.timeSigNumerator) + 1
                 if transportClock.bar != newBar { transportClock.bar = newBar }
                 if transportClock.beat != newBeat { transportClock.beat = newBeat }
+                updateSectionBarProgress()
             }
         }
 
@@ -909,6 +1485,7 @@ public final class JellySyncClient: ObservableObject {
            (anchor.currentTime + elapsed) >= nextStart {
             activeSectionId = nextId
             nextSectionId = (nextIdx + 1 < sections.count) ? sections[nextIdx + 1].id : nil
+            updateSectionBarProgress()
         }
     }
 }

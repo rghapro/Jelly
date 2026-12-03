@@ -7,14 +7,18 @@ struct RootStageView: View {
 
     @State private var isHostSheetPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
+    @State private var isCloudFolderPickerPresented: Bool = false
     @State private var importError: String? = nil
 
     var body: some View {
         NavigationSplitView {
             SetlistSidebarView(
                 syncClient: syncClient,
+                libraryStore: syncClient.libraryStore,
+                cloudSync: syncClient.cloudSync,
                 onOpenConnect: { isHostSheetPresented = true },
-                onImportOffline: { isFileImporterPresented = true }
+                onImportOffline: { isFileImporterPresented = true },
+                onLinkCloudFolder: { isCloudFolderPickerPresented = true }
             )
         } detail: {
             ChartStageView(
@@ -28,14 +32,14 @@ struct RootStageView: View {
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.json, .plainText, .text],
-            allowsMultipleSelection: false
+            allowedContentTypes: [.json, .plainText, .text, .pdf, .xml, .data],
+            allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                guard !urls.isEmpty else { return }
                 do {
-                    try syncClient.importOfflineFile(from: url)
+                    try syncClient.importFilesToLibrary(from: urls)
                 } catch {
                     importError = error.localizedDescription
                 }
@@ -53,7 +57,34 @@ struct RootStageView: View {
         }
         .onAppear {
             updateBonjourScanning()
+            if syncClient.cloudSync.isLinked {
+                Task { await syncClient.cloudSync.syncNow() }
+            }
         }
+        .onOpenURL { url in
+            do {
+                try syncClient.importFilesToLibrary(from: [url])
+            } catch {
+                importError = error.localizedDescription
+            }
+        }
+        .background(
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fileImporter(
+                    isPresented: $isCloudFolderPickerPresented,
+                    allowedContentTypes: [.folder],
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        syncClient.cloudSync.linkFolder(url: url)
+                    case .failure(let error):
+                        importError = error.localizedDescription
+                    }
+                }
+        )
         .onChange(of: syncClient.connectionState) { _, _ in
             updateBonjourScanning()
         }
@@ -63,7 +94,7 @@ struct RootStageView: View {
     }
 
     private func updateBonjourScanning() {
-        if isHostSheetPresented || !syncClient.connectionState.isConnected {
+        if isHostSheetPresented {
             browser.start()
         } else {
             browser.stop()

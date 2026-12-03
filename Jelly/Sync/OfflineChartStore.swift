@@ -14,6 +14,9 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var skipSongsWithoutCharts: Bool = true
     public var locallySkippedSongIds: Set<UUID> = []
     public var autoLinkLookaheadBeats: Int = 0
+    public var autoSaveSyncedChartsToLibrary: Bool = true
+    public var preferredInstrumentRole: ChartInstrumentRole? = nil
+    public var preferredPartName: String? = nil
     public var columnOverridesBySongId: [UUID: [UUID: Int]] = [:]
 
     private enum CodingKeys: String, CodingKey {
@@ -28,6 +31,9 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case skipSongsWithoutCharts
         case locallySkippedSongIds
         case autoLinkLookaheadBeats
+        case autoSaveSyncedChartsToLibrary
+        case preferredInstrumentRole
+        case preferredPartName
         case columnOverridesBySongId
     }
 
@@ -46,6 +52,16 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         self.skipSongsWithoutCharts = try c.decodeIfPresent(Bool.self, forKey: .skipSongsWithoutCharts) ?? true
         self.locallySkippedSongIds = try c.decodeIfPresent(Set<UUID>.self, forKey: .locallySkippedSongIds) ?? []
         self.autoLinkLookaheadBeats = try c.decodeIfPresent(Int.self, forKey: .autoLinkLookaheadBeats) ?? 0
+        self.autoSaveSyncedChartsToLibrary = try c.decodeIfPresent(Bool.self, forKey: .autoSaveSyncedChartsToLibrary) ?? true
+        let decodedPartName = try c.decodeIfPresent(String.self, forKey: .preferredPartName)
+        self.preferredInstrumentRole = try c.decodeIfPresent(ChartInstrumentRole.self, forKey: .preferredInstrumentRole)
+        if let decodedPartName, !decodedPartName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.preferredPartName = decodedPartName
+        } else if let legacyRole = self.preferredInstrumentRole {
+            self.preferredPartName = legacyRole.displayName
+        } else {
+            self.preferredPartName = nil
+        }
         self.columnOverridesBySongId = try c.decodeIfPresent([UUID: [UUID: Int]].self, forKey: .columnOverridesBySongId) ?? [:]
     }
 }
@@ -160,6 +176,26 @@ public final class OfflineChartStore {
         return try? Data(contentsOf: url)
     }
 
+    public func saveCachedMusicXml(_ data: Data, forId id: UUID) {
+        let url = chartsDirectory.appendingPathComponent("\(id.uuidString).musicxml")
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public func loadCachedMusicXml(forId id: UUID) -> Data? {
+        let url = chartsDirectory.appendingPathComponent("\(id.uuidString).musicxml")
+        return try? Data(contentsOf: url)
+    }
+
+    public func clearCachedSetlistAndCharts() {
+        let setlistURL = rootDirectory.appendingPathComponent("last_setlist.json")
+        try? fileManager.removeItem(at: setlistURL)
+        if let items = try? fileManager.contentsOfDirectory(at: chartsDirectory, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? fileManager.removeItem(at: item)
+            }
+        }
+    }
+
     // MARK: - PencilKit Drawings (per song)
 
     public func saveDrawingData(_ data: Data, forSongId songId: UUID) {
@@ -170,5 +206,21 @@ public final class OfflineChartStore {
     public func loadDrawingData(forSongId songId: UUID) -> Data? {
         let url = drawingsDirectory.appendingPathComponent("\(songId.uuidString).pkdrawing")
         return try? Data(contentsOf: url)
+    }
+
+    public func saveDrawingData(_ data: Data, forDrawingKey key: String) {
+        let url = drawingsDirectory.appendingPathComponent("\(key).pkdrawing")
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public func loadDrawingData(forDrawingKey key: String, legacyFallbackSongId: UUID? = nil) -> Data? {
+        let url = drawingsDirectory.appendingPathComponent("\(key).pkdrawing")
+        if let data = try? Data(contentsOf: url) {
+            return data
+        }
+        if let legacyFallbackSongId, key != legacyFallbackSongId.uuidString {
+            return loadDrawingData(forSongId: legacyFallbackSongId)
+        }
+        return nil
     }
 }
