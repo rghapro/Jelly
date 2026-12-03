@@ -618,6 +618,15 @@ struct ChartStageView: View {
                 Text(group.primaryArrangementSection.name.uppercased())
                     .font(.system(size: max(12, syncClient.settings.fontSize * 0.72), weight: .heavy))
                     .foregroundStyle(accent)
+                if let sliceLabel = group.sliceLabel {
+                    Text(sliceLabel)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18))
+                        .clipShape(Capsule())
+                }
                 if group.spanCount > 1 {
                     if isActive, let partIdx = group.activePartIndex(for: syncClient.activeSectionId) {
                         Text("\(partIdx + 1) / \(group.spanCount)")

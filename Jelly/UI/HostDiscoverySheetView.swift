@@ -67,7 +67,7 @@ struct HostDiscoverySheetView: View {
                     if browser.hosts.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Searching for PeanutButter on stage Wi-Fi...")
+                            Text("Searching for Host...")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
