@@ -200,6 +200,7 @@ struct ChartStageView: View {
                             groupedSections: groupedSections,
                             baseKey: pageBaseKey,
                             targetKey: pageLiveKey,
+                            notationMode: syncClient.settings.effectiveNotationMode(for: pageSong.songId),
                             isLiveActive: isLiveFollowedPage,
                             isViewedPage: isViewedPage
                         )
@@ -310,6 +311,23 @@ struct ChartStageView: View {
                     }
                 }
 
+                if let song, syncClient.currentViewedChart?.sourceFormat == .structured {
+                    let activeNotation = syncClient.settings.effectiveNotationMode(for: song.songId)
+                    Button {
+                        let nextMode: ChordNotationMode = activeNotation == .nashvilleNumbers ? .chords : .nashvilleNumbers
+                        syncClient.settings.setNotationMode(nextMode, for: song.songId)
+                    } label: {
+                        Text(activeNotation == .nashvilleNumbers ? "123" : "Chords")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(activeNotation == .nashvilleNumbers ? Color.cyan : .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(activeNotation == .nashvilleNumbers ? Color.cyan.opacity(0.18) : Color.primary.opacity(0.08))
+                            .clipShape(Capsule())
+                    }
+                    .help("Toggle Chords / Nashville Numbers for this song")
+                }
+
                 if song != nil {
                     Button {
                         isEditingInk.toggle()
@@ -368,7 +386,7 @@ struct ChartStageView: View {
     }
 
     private var formattedKeyBadge: String {
-        if syncClient.settings.notationMode == .nashvilleNumbers {
+        if syncClient.settings.effectiveNotationMode(for: song?.songId) == .nashvilleNumbers {
             return "Key: \(effectiveLiveKey.displayName) (NNS)"
         }
         if syncClient.settings.capo > 0 {
@@ -479,6 +497,7 @@ struct ChartStageView: View {
         groupedSections: [GroupedChartSection],
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        notationMode: ChordNotationMode,
         isLiveActive: Bool = true,
         isViewedPage: Bool = true
     ) -> some View {
@@ -495,6 +514,7 @@ struct ChartStageView: View {
                                 allGroups: groupedSections,
                                 baseKey: baseKey,
                                 targetKey: targetKey,
+                                notationMode: notationMode,
                                 isLiveActive: isLiveActive
                             )
                             columnStack(
@@ -504,13 +524,14 @@ struct ChartStageView: View {
                                 allGroups: groupedSections,
                                 baseKey: baseKey,
                                 targetKey: targetKey,
+                                notationMode: notationMode,
                                 isLiveActive: isLiveActive
                             )
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(groupedSections) { group in
-                                sectionCard(group, baseKey: baseKey, targetKey: targetKey, isLiveActive: isLiveActive)
+                                sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
                                     .id(group.id)
                             }
                         }
@@ -545,15 +566,16 @@ struct ChartStageView: View {
         allGroups: [GroupedChartSection],
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        notationMode: ChordNotationMode,
         isLiveActive: Bool = true
     ) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(groups) { group in
                 if isEditingInk {
-                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, isLiveActive: isLiveActive)
+                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
                         .id(group.id)
                 } else {
-                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, isLiveActive: isLiveActive)
+                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
                         .id(group.id)
                         .draggable(group.id.uuidString)
                 }
@@ -607,6 +629,7 @@ struct ChartStageView: View {
         _ group: GroupedChartSection,
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        notationMode: ChordNotationMode,
         isLiveActive: Bool = true
     ) -> some View {
         let isActive = isLiveActive && group.contains(arrangementSectionId: syncClient.activeSectionId)
@@ -660,7 +683,7 @@ struct ChartStageView: View {
 
             if let chartSection = group.chartSection {
                 ForEach(chartSection.lines) { line in
-                    chartLineView(line, baseKey: baseKey, targetKey: targetKey)
+                    chartLineView(line, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode)
                 }
             } else {
                 Text("—")
@@ -685,7 +708,12 @@ struct ChartStageView: View {
     }
 
     @ViewBuilder
-    private func chartLineView(_ line: ChartLine, baseKey: MusicalKey? = nil, targetKey: MusicalKey? = nil) -> some View {
+    private func chartLineView(
+        _ line: ChartLine,
+        baseKey: MusicalKey? = nil,
+        targetKey: MusicalKey? = nil,
+        notationMode: ChordNotationMode
+    ) -> some View {
         let fontSize = syncClient.settings.fontSize
         let chordColor = syncClient.settings.darkStageTheme ? Color(red: 0.99, green: 0.78, blue: 0.28) : Color(red: 0.76, green: 0.38, blue: 0.02)
         let resolvedBaseKey = baseKey ?? chartBaseKey
@@ -718,12 +746,12 @@ struct ChartStageView: View {
                     fontSize: fontSize,
                     chordColor: chordColor,
                     formatChord: { raw in
-                        ChordFormatter.formatToken(
+                        ChordFormatter.formatTokenParts(
                             raw,
                             fromKey: resolvedBaseKey,
                             toKey: resolvedTargetKey,
                             capo: syncClient.settings.capo,
-                            notation: syncClient.settings.notationMode,
+                            notation: notationMode,
                             accidentalPreference: syncClient.settings.accidentalPreference
                         )
                     }
@@ -737,7 +765,28 @@ struct ChartStageView: View {
     private var musicianSettingsPopover: some View {
         Form {
             Section("Chords & Capo") {
-                Picker("Notation", selection: $syncClient.settings.notationMode) {
+                if let songId = song?.songId {
+                    HStack {
+                        Text("This Song")
+                        Spacer()
+                        if syncClient.settings.notationModeOverridesBySongId[songId] != nil {
+                            Button("Reset") {
+                                syncClient.settings.notationModeOverridesBySongId.removeValue(forKey: songId)
+                            }
+                            .font(.caption)
+                        }
+                    }
+                    Picker("This Song Notation", selection: Binding(
+                        get: { syncClient.settings.effectiveNotationMode(for: songId) },
+                        set: { syncClient.settings.setNotationMode($0, for: songId) }
+                    )) {
+                        Text("Chords").tag(ChordNotationMode.chords)
+                        Text("Numbers").tag(ChordNotationMode.nashvilleNumbers)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Picker("Default (All Songs)", selection: $syncClient.settings.notationMode) {
                     Text("Chords").tag(ChordNotationMode.chords)
                     Text("Nashville Numbers").tag(ChordNotationMode.nashvilleNumbers)
                 }
@@ -1089,7 +1138,24 @@ private struct WrappingChordLineView: View {
     let showLyrics: Bool
     let fontSize: Double
     let chordColor: Color
-    let formatChord: (String) -> String
+    let formatChord: (String) -> FormattedChord?
+
+    private func styledChordText(raw: String) -> Text {
+        guard let parts = formatChord(raw) else {
+            return Text(raw)
+        }
+        if parts.isNashville && !parts.nashvilleSuperscriptQuality.isEmpty {
+            let baseText = Text("\(parts.root)\(parts.nashvilleBaselineQuality)")
+            let superText = Text(parts.nashvilleSuperscriptQuality)
+                .font(.system(size: fontSize * 0.62, weight: .bold, design: .monospaced))
+                .baselineOffset(fontSize * 0.26)
+            if let bass = parts.bass {
+                return baseText + superText + Text("/\(bass)")
+            }
+            return baseText + superText
+        }
+        return Text(parts.plainText)
+    }
 
     var body: some View {
         let chordGap = max(10, fontSize * 0.6)
@@ -1100,7 +1166,7 @@ private struct WrappingChordLineView: View {
             ) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
                     if let chord = seg.chord, !chord.isEmpty {
-                        Text(formatChord(chord))
+                        styledChordText(raw: chord)
                             .font(.system(size: fontSize * 0.88, weight: .bold, design: .monospaced))
                             .foregroundStyle(chordColor)
                             .fixedSize(horizontal: true, vertical: false)
@@ -1119,7 +1185,7 @@ private struct WrappingChordLineView: View {
                             let isLastInLine = (unitIdx == wordUnits.count - 1) && (pieceIdx == unit.count - 1)
                             VStack(alignment: .leading, spacing: 2) {
                                 if let chord = seg.chord, !chord.isEmpty {
-                                    Text(formatChord(chord))
+                                    styledChordText(raw: chord)
                                         .font(.system(size: fontSize * 0.88, weight: .bold, design: .monospaced))
                                         .foregroundStyle(chordColor)
                                         .fixedSize(horizontal: true, vertical: false)

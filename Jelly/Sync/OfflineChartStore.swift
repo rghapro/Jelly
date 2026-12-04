@@ -18,6 +18,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var preferredInstrumentRole: ChartInstrumentRole? = nil
     public var preferredPartName: String? = nil
     public var columnOverridesBySongId: [UUID: [UUID: Int]] = [:]
+    public var notationModeOverridesBySongId: [UUID: ChordNotationMode] = [:]
 
     private enum CodingKeys: String, CodingKey {
         case capo
@@ -35,6 +36,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case preferredInstrumentRole
         case preferredPartName
         case columnOverridesBySongId
+        case notationModeOverridesBySongId
     }
 
     public init() {}
@@ -63,6 +65,22 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
             self.preferredPartName = nil
         }
         self.columnOverridesBySongId = try c.decodeIfPresent([UUID: [UUID: Int]].self, forKey: .columnOverridesBySongId) ?? [:]
+        self.notationModeOverridesBySongId = try c.decodeIfPresent([UUID: ChordNotationMode].self, forKey: .notationModeOverridesBySongId) ?? [:]
+    }
+
+    public func effectiveNotationMode(for songId: UUID?) -> ChordNotationMode {
+        guard let songId, let override = notationModeOverridesBySongId[songId] else {
+            return notationMode
+        }
+        return override
+    }
+
+    public mutating func setNotationMode(_ mode: ChordNotationMode, for songId: UUID) {
+        if mode == notationMode {
+            notationModeOverridesBySongId.removeValue(forKey: songId)
+        } else {
+            notationModeOverridesBySongId[songId] = mode
+        }
     }
 }
 
