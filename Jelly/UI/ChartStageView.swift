@@ -1268,9 +1268,7 @@ private struct PDFChartRepresentable: UIViewRepresentable {
         var loadedSongId: UUID?
         var loadedPDFByteCount: Int = 0
         var lastScrolledArrangementSectionId: UUID?
-        var lastHighlightedSectionId: UUID?
         var lastManualScrollId: UUID?
-        var activeHighlight: (page: PDFPage, annotation: PDFAnnotation)?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1291,18 +1289,11 @@ private struct PDFChartRepresentable: UIViewRepresentable {
     func updateUIView(_ pdfView: PDFView, context: Context) {
         let coordinator = context.coordinator
         if coordinator.loadedSongId != songId || coordinator.loadedPDFByteCount != pdfData.count || pdfView.document == nil {
-            clearHighlight(coordinator: coordinator)
             pdfView.document = PDFDocument(data: pdfData)
             coordinator.loadedSongId = songId
             coordinator.loadedPDFByteCount = pdfData.count
             coordinator.lastScrolledArrangementSectionId = nil
-            coordinator.lastHighlightedSectionId = nil
             coordinator.lastManualScrollId = nil
-        }
-
-        if activeSectionId != coordinator.lastHighlightedSectionId {
-            coordinator.lastHighlightedSectionId = activeSectionId
-            updateSectionHighlight(pdfView: pdfView, activeSectionId: activeSectionId, coordinator: coordinator)
         }
 
         if let manual = manualScrollTarget, manual != coordinator.lastManualScrollId {
@@ -1322,64 +1313,6 @@ private struct PDFChartRepresentable: UIViewRepresentable {
             coordinator.lastScrolledArrangementSectionId = active
             scroll(pdfView: pdfView, toArrangementSectionId: active)
         }
-    }
-
-    private func clearHighlight(coordinator: Coordinator) {
-        if let existing = coordinator.activeHighlight {
-            existing.page.removeAnnotation(existing.annotation)
-            coordinator.activeHighlight = nil
-        }
-    }
-
-    private func updateSectionHighlight(pdfView: PDFView, activeSectionId: UUID?, coordinator: Coordinator) {
-        clearHighlight(coordinator: coordinator)
-        guard let sectionId = activeSectionId,
-              !chart.pdfSectionAnchors.isEmpty,
-              let doc = pdfView.document else {
-            return
-        }
-        let chartSectionId = resolvedSections.first(where: { $0.arrangementSection.id == sectionId })?.chartSection?.id
-        guard let anchor = chart.pdfSectionAnchors.first(where: {
-            $0.chartSectionId == chartSectionId || $0.chartSectionId == sectionId
-        }) else {
-            return
-        }
-        let pageIndex = anchor.pageIndex
-        guard pageIndex >= 0,
-              pageIndex < doc.pageCount,
-              let page = doc.page(at: pageIndex) else {
-            return
-        }
-
-        let nextOnPage = chart.pdfSectionAnchors
-            .filter { $0.pageIndex == pageIndex && $0.normalizedY > anchor.normalizedY + 0.02 }
-            .map(\.normalizedY)
-            .min()
-        let endNormalizedY: Double = if let nextY = nextOnPage {
-            min(1.0, max(anchor.normalizedY + 0.08, nextY - 0.01))
-        } else {
-            min(1.0, anchor.normalizedY + 0.22)
-        }
-
-        let bounds = page.bounds(for: .cropBox)
-        let topY = bounds.minY + bounds.height * (1.0 - anchor.normalizedY)
-        let bottomY = bounds.minY + bounds.height * (1.0 - endNormalizedY)
-        let rect = CGRect(
-            x: bounds.minX + 12,
-            y: bottomY,
-            width: max(20, bounds.width - 24),
-            height: max(12, topY - bottomY)
-        )
-
-        let annotation = PDFAnnotation(bounds: rect, forType: .square, withProperties: nil)
-        annotation.color = UIColor.systemCyan.withAlphaComponent(0.55)
-        annotation.interiorColor = UIColor.systemCyan.withAlphaComponent(0.14)
-        let border = PDFBorder()
-        border.lineWidth = 2.0
-        annotation.border = border
-
-        page.addAnnotation(annotation)
-        coordinator.activeHighlight = (page, annotation)
     }
 
     private func scroll(pdfView: PDFView, toArrangementSectionId sectionId: UUID) {
