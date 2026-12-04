@@ -9,6 +9,8 @@ public struct DiscoveredPeanutButterHost: Identifiable, Hashable, Sendable {
     public let peerUUID: String
     public let requiresPasscode: Bool
     public let protocolVersion: Int
+    public var resolvedHost: String?
+    public var resolvedPort: UInt16?
 
     public init(
         id: String,
@@ -16,7 +18,9 @@ public struct DiscoveredPeanutButterHost: Identifiable, Hashable, Sendable {
         endpoint: NWEndpoint,
         peerUUID: String,
         requiresPasscode: Bool,
-        protocolVersion: Int
+        protocolVersion: Int,
+        resolvedHost: String? = nil,
+        resolvedPort: UInt16? = nil
     ) {
         self.id = id
         self.name = name
@@ -24,6 +28,8 @@ public struct DiscoveredPeanutButterHost: Identifiable, Hashable, Sendable {
         self.peerUUID = peerUUID
         self.requiresPasscode = requiresPasscode
         self.protocolVersion = protocolVersion
+        self.resolvedHost = resolvedHost
+        self.resolvedPort = resolvedPort
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -31,7 +37,11 @@ public struct DiscoveredPeanutButterHost: Identifiable, Hashable, Sendable {
     }
 
     public static func == (lhs: DiscoveredPeanutButterHost, rhs: DiscoveredPeanutButterHost) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.requiresPasscode == rhs.requiresPasscode
+        lhs.id == rhs.id &&
+        lhs.name == rhs.name &&
+        lhs.requiresPasscode == rhs.requiresPasscode &&
+        lhs.resolvedHost == rhs.resolvedHost &&
+        lhs.resolvedPort == rhs.resolvedPort
     }
 }
 
@@ -44,6 +54,8 @@ public final class BonjourHostBrowser: ObservableObject {
 
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.peanutbutter.jelly.bonjour", qos: .userInitiated)
+    private var resolvedCache: [String: (host: String, port: UInt16)] = [:]
+    private var resolvingIds: Set<String> = []
 
     public init() {}
 
@@ -90,6 +102,8 @@ public final class BonjourHostBrowser: ObservableObject {
     public func restart() {
         stop()
         hosts = []
+        resolvedCache.removeAll()
+        resolvingIds.removeAll()
         start()
     }
 
@@ -130,16 +144,37 @@ public final class BonjourHostBrowser: ObservableObject {
             }
 
             guard chartsEnabled else { continue }
+            let id = "\(peerUUID)::\(serviceName)"
+            let cached = resolvedCache[id]
             mapped.append(DiscoveredPeanutButterHost(
-                id: "\(peerUUID)::\(serviceName)",
+                id: id,
                 name: nickname,
                 endpoint: result.endpoint,
                 peerUUID: peerUUID,
                 requiresPasscode: requiresPasscode,
-                protocolVersion: proto
+                protocolVersion: proto,
+                resolvedHost: cached?.host,
+                resolvedPort: cached?.port
             ))
         }
         hosts = mapped.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        for host in mapped where host.resolvedHost == nil && !resolvingIds.contains(host.id) {
+            resolvingIds.insert(host.id)
+            let hostId = host.id
+            let endpoint = host.endpoint
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.resolvingIds.remove(hostId) }
+                if let resolved = try? await Self.resolveHostAndPort(for: endpoint) {
+                    self.resolvedCache[hostId] = resolved
+                    if let idx = self.hosts.firstIndex(where: { $0.id == hostId }) {
+                        self.hosts[idx].resolvedHost = resolved.host
+                        self.hosts[idx].resolvedPort = resolved.port
+                    }
+                }
+            }
+        }
     }
 
     /// Resolves a Bonjour `NWEndpoint` into a `(host, port)` suitable for `URLSession` HTTP + WebSocket URLs.
@@ -208,7 +243,7 @@ public final class BonjourHostBrowser: ObservableObject {
             }
 
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 4.0) {
+            queue.asyncAfter(deadline: .now() + 2.5) {
                 complete(.failure(URLError(.timedOut)))
             }
         }

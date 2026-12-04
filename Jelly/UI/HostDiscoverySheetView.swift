@@ -11,7 +11,9 @@ struct HostDiscoverySheetView: View {
     @State private var selectedProtectedHost: DiscoveredPeanutButterHost? = nil
 
     var body: some View {
-        NavigationStack {
+        let theme = syncClient.settings.stageTheme
+        let rowBg = JellyTheme.modalCardBackground(theme: theme)
+        return NavigationStack {
             List {
                 switch syncClient.connectionState {
                 case .connecting(let label):
@@ -27,12 +29,14 @@ struct HostDiscoverySheetView: View {
                             .buttonStyle(.bordered)
                         }
                     }
+                    .listRowBackground(rowBg)
                 case .error(let msg):
                     Section {
                         Label(msg, systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline)
                             .foregroundStyle(.red)
                     }
+                    .listRowBackground(rowBg)
                 default:
                     EmptyView()
                 }
@@ -45,6 +49,7 @@ struct HostDiscoverySheetView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
+                    .listRowBackground(rowBg)
                 } else if let protected = selectedProtectedHost {
                     Section("Passcode Required for \(protected.name)") {
                         SecureField("Enter Band / Charts Passcode", text: $passcodeInput)
@@ -61,6 +66,7 @@ struct HostDiscoverySheetView: View {
                             .buttonStyle(.borderedProminent)
                         }
                     }
+                    .listRowBackground(rowBg)
                 }
 
                 Section {
@@ -82,18 +88,24 @@ struct HostDiscoverySheetView: View {
                             } label: {
                                 HStack {
                                     Image(systemName: "desktopcomputer")
-                                        .foregroundStyle(.cyan)
+                                        .foregroundStyle(JellyTheme.pbBlue)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(host.name)
                                             .font(.headline)
-                                        Text("_peanutbutter._tcp • v\(host.protocolVersion)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        if let ip = host.resolvedHost, let port = host.resolvedPort {
+                                            Text("\(ip):\(String(port))")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("Resolving address...")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer()
                                     if host.requiresPasscode {
                                         Image(systemName: "lock.fill")
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(JellyTheme.pbAmberText)
                                     }
                                     Image(systemName: "chevron.right")
                                         .font(.caption)
@@ -112,6 +124,7 @@ struct HostDiscoverySheetView: View {
                         .font(.caption)
                     }
                 }
+                .listRowBackground(rowBg)
 
                 Section("Manual IP Connection") {
                     TextField("Host IP (e.g. 192.168.1.42)", text: $manualHost)
@@ -131,6 +144,7 @@ struct HostDiscoverySheetView: View {
                     }
                     .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .listRowBackground(rowBg)
 
                 if syncClient.connectionState.isConnected || syncClient.connectionState.isConnecting {
                     Section {
@@ -139,8 +153,11 @@ struct HostDiscoverySheetView: View {
                             dismiss()
                         }
                     }
+                    .listRowBackground(rowBg)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(JellyTheme.modalBackground(theme: theme))
             .navigationTitle("Connect to PeanutButter")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -160,5 +177,7 @@ struct HostDiscoverySheetView: View {
                 }
             }
         }
+        .tint(JellyTheme.pbBlue)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
     }
 }

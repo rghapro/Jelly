@@ -47,7 +47,48 @@ public final class JellyTransportClock: ObservableObject {
     @Published public var sectionBar: Int = 0
     @Published public var sectionTotalBars: Int = 0
 
+    public var activeSectionStartTime: TimeInterval? = nil
+    public var activeSectionDuration: TimeInterval? = nil
+    public var songTimeAnchor: TimeInterval = 0
+    public var songTimeAnchorDate: Date = .distantPast
+    public var playbackRate: Double = 1.0
+    public var bpm: Double = 120
+    public var timeSignatureNumerator: Int = 4
+    public var timeSignatureDenominator: Int = 4
+    public var lastBeatDate: Date = .distantPast
+
     public init() {}
+
+    public func currentEstimatedSongTime(at date: Date) -> TimeInterval {
+        guard songTimeAnchorDate != .distantPast else { return songTimeAnchor }
+        let elapsed = max(0.0, date.timeIntervalSince(songTimeAnchorDate))
+        return songTimeAnchor + elapsed * playbackRate
+    }
+
+    public func syncTransportTime(_ hostTime: TimeInterval, at now: Date) {
+        guard songTimeAnchorDate != .distantPast else {
+            songTimeAnchor = hostTime
+            songTimeAnchorDate = now
+            playbackRate = 1.0
+            return
+        }
+        let currentEstimate = currentEstimatedSongTime(at: now)
+        let drift = hostTime - currentEstimate
+        if abs(drift) > 0.40 {
+            songTimeAnchor = hostTime
+            songTimeAnchorDate = now
+            playbackRate = 1.0
+        } else {
+            songTimeAnchor = currentEstimate
+            songTimeAnchorDate = now
+            playbackRate = abs(drift) < 0.06 ? 1.0 : max(0.90, min(1.10, 1.0 + drift * 0.5))
+        }
+    }
+
+    public func resetTimeAnchor() {
+        songTimeAnchorDate = .distantPast
+        playbackRate = 1.0
+    }
 }
 
 /// Manages WebSocket + HTTP sync with PeanutButter and offline `.jellyset`/`.jellychart` loading.
@@ -113,20 +154,30 @@ public final class JellySyncClient: ObservableObject {
     }
 
     private static let beatFallbackGraceSeconds: TimeInterval = 0.08
+    private static let silentReconnectGraceSeconds: TimeInterval = 2.0
     private static let reconnectTimeoutSeconds: TimeInterval = 60
-    private static let reconnectBackoffSeconds: [Double] = [2, 2, 3, 5, 5, 8]
+    private static let reconnectBackoffSeconds: [Double] = [0.2, 0.6, 1.5, 2.5, 4, 6, 8]
 
     private let store = OfflineChartStore.shared
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config)
+    }()
+    private let wsSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 0
+        config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var resolveTask: Task<Void, Never>?
+    private var wsHandshakeTimeoutTask: Task<Void, Never>?
     private var cueDismissTask: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var clockAnchor: ClockAnchor?
@@ -139,6 +190,7 @@ public final class JellySyncClient: ObservableObject {
     private var targetDisplayName: String = "PeanutButter"
     private var activePasscode: String?
     private var shouldAutoReconnect: Bool = false
+    private var isSilentReconnecting: Bool = false
     private var reconnectStartedAt: Date?
     private var reconnectAttempt: Int = 0
 
@@ -427,6 +479,12 @@ public final class JellySyncClient: ObservableObject {
     }
 
     public func connect(toDiscovered host: DiscoveredPeanutButterHost, passcode: String? = nil) {
+        if let resolvedHost = host.resolvedHost, let resolvedPort = host.resolvedPort {
+            print("[JellySync] Using pre-resolved '\(host.name)' -> \(resolvedHost):\(resolvedPort)")
+            connect(host: resolvedHost, port: resolvedPort, displayName: host.name, passcode: passcode)
+            return
+        }
+
         disconnect(clearReconnect: true)
         connectionState = .connecting(host.name)
         print("[JellySync] Resolving Bonjour host '\(host.name)'...")
@@ -474,6 +532,7 @@ public final class JellySyncClient: ObservableObject {
         stopLocalClock()
         if clearReconnect {
             shouldAutoReconnect = false
+            isSilentReconnecting = false
             resolveTask?.cancel()
             resolveTask = nil
             reconnectTask?.cancel()
@@ -483,6 +542,10 @@ public final class JellySyncClient: ObservableObject {
         }
         receiveTask?.cancel()
         receiveTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        wsHandshakeTimeoutTask?.cancel()
+        wsHandshakeTimeoutTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         if clearReconnect {
@@ -868,18 +931,32 @@ public final class JellySyncClient: ObservableObject {
 
     // MARK: - WebSocket & HTTP Internals
 
-    private func openWebSocket(host: String, port: UInt16, passcode: String?) {
+    private func openWebSocket(host: String, port: UInt16, passcode: String?, silent: Bool = false) {
         guard let wsURL = URL(string: "ws://\(host):\(port)/ws") else {
             print("[JellySync] Invalid WebSocket URL for host='\(host)' port=\(port)")
+            isSilentReconnecting = false
             connectionState = .error("Invalid host URL")
             return
         }
 
-        print("[JellySync] Opening WebSocket \(wsURL.absoluteString)")
-        connectionState = .connecting(targetDisplayName)
-        let task = session.webSocketTask(with: wsURL)
+        print("[JellySync] Opening WebSocket \(wsURL.absoluteString)\(silent ? " (silent)" : "")")
+        if !silent {
+            connectionState = .connecting(targetDisplayName)
+        }
+        let task = wsSession.webSocketTask(with: wsURL)
+        task.maximumMessageSize = 8 * 1024 * 1024
         self.webSocketTask = task
         task.resume()
+
+        wsHandshakeTimeoutTask?.cancel()
+        wsHandshakeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self, self.webSocketTask === task else { return }
+            if !self.connectionState.isConnected {
+                print("[JellySync] WebSocket handshake timed out for \(wsURL.absoluteString)")
+                self.handleSocketFailure(URLError(.timedOut))
+            }
+        }
 
         let hello = ChartClientHello(
             role: .charts,
@@ -892,36 +969,61 @@ public final class JellySyncClient: ObservableObject {
             task.send(.string(text)) { [weak self] error in
                 if let error {
                     Task { @MainActor [weak self] in
-                        self?.handleSocketFailure(error)
+                        guard let self, self.webSocketTask === task else { return }
+                        self.handleSocketFailure(error)
                     }
                 }
             }
         }
 
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop(task: task)
+        receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    await MainActor.run { [weak self] in
+                        self?.handleReceivedMessage(message, from: task)
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        await MainActor.run { [weak self] in
+                            guard let self, self.webSocketTask === task else { return }
+                            self.handleSocketFailure(error)
+                        }
+                    }
+                    return
+                }
+            }
         }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
-        while !Task.isCancelled {
-            do {
-                let message = try await task.receive()
-                switch message {
-                case .string(let text):
-                    handleIncomingText(text)
-                case .data(let data):
-                    if let text = String(data: data, encoding: .utf8) {
-                        handleIncomingText(text)
+    private func handleReceivedMessage(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) {
+        guard self.webSocketTask === task else { return }
+        switch message {
+        case .string(let text):
+            handleIncomingText(text)
+        case .data(let data):
+            if let text = String(data: data, encoding: .utf8) {
+                handleIncomingText(text)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func startPingLoop(for task: URLSessionWebSocketTask) {
+        pingTask?.cancel()
+        pingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, let self, self.webSocketTask === task else { return }
+                task.sendPing { [weak self] error in
+                    if let error {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.webSocketTask === task else { return }
+                            self.handleSocketFailure(error)
+                        }
                     }
-                @unknown default:
-                    break
                 }
-            } catch {
-                if !Task.isCancelled {
-                    handleSocketFailure(error)
-                }
-                return
             }
         }
     }
@@ -932,10 +1034,16 @@ public final class JellySyncClient: ObservableObject {
         if let welcome = try? JSONDecoder().decode(ChartServerWelcome.self, from: data),
            welcome.type == "welcome" {
             print("[JellySync] Connected! Welcome from '\(welcome.hostName)'")
+            wsHandshakeTimeoutTask?.cancel()
+            wsHandshakeTimeoutTask = nil
+            isSilentReconnecting = false
             reconnectStartedAt = nil
             reconnectAttempt = 0
             connectionState = .connected(hostName: welcome.hostName)
             isFollowingLive = true
+            if let activeTask = webSocketTask {
+                startPingLoop(for: activeTask)
+            }
             Task {
                 await fetchSetlistAndCharts()
             }
@@ -1030,9 +1138,11 @@ public final class JellySyncClient: ObservableObject {
                 liveTimeSignatureDenominator = max(1, tsDen)
                 liveTimeSignature = "\(tsNum)/\(tsDen)"
                 if let existing = clockAnchor, existing.songId == songId {
+                    let d = existing.receivedAt.duration(to: .now)
+                    let elapsed = max(0.0, Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18)
                     clockAnchor = ClockAnchor(
                         songId: songId,
-                        currentTime: existing.currentTime,
+                        currentTime: existing.currentTime + elapsed,
                         bar: transportClock.bar,
                         beat: transportClock.beat,
                         bpm: bpm > 20 ? bpm : existing.bpm,
@@ -1041,6 +1151,7 @@ public final class JellySyncClient: ObservableObject {
                         receivedAt: .now
                     )
                 }
+                updateSectionBarProgress()
             }
         case .directionalCueFired(let songId, _, let label, _):
             if isFollowingLive, currentViewedSong?.songId == songId {
@@ -1069,11 +1180,20 @@ public final class JellySyncClient: ObservableObject {
                 stopLocalClock()
                 return
             }
+            let previousBar = transportClock.bar
+            let previousBeat = transportClock.beat
             if transportClock.bar != b { transportClock.bar = b }
             if transportClock.beat != bt { transportClock.beat = bt }
-            updateSectionBarProgress()
             if playing {
                 let effectiveBPM = liveBPM > 20 ? liveBPM : (currentViewedSong?.bpm ?? 120)
+                let now = Date()
+                transportClock.syncTransportTime(currentTime, at: now)
+                transportClock.bpm = effectiveBPM
+                transportClock.timeSignatureNumerator = max(1, liveTimeSignatureNumerator)
+                transportClock.timeSignatureDenominator = max(1, liveTimeSignatureDenominator)
+                if b > previousBar || (b == previousBar && bt > previousBeat) || transportClock.lastBeatDate == .distantPast {
+                    transportClock.lastBeatDate = now
+                }
                 clockAnchor = ClockAnchor(
                     songId: songId,
                     currentTime: currentTime,
@@ -1084,6 +1204,7 @@ public final class JellySyncClient: ObservableObject {
                     timeSigDenominator: max(1, liveTimeSignatureDenominator),
                     receivedAt: .now
                 )
+                updateSectionBarProgress()
                 startLocalClock()
             } else {
                 stopLocalClock()
@@ -1094,11 +1215,16 @@ public final class JellySyncClient: ObservableObject {
     }
 
     private func handleSocketFailure(_ error: Error) {
-        stopLocalClock()
+        wsHandshakeTimeoutTask?.cancel()
+        wsHandshakeTimeoutTask = nil
+        pingTask?.cancel()
+        pingTask = nil
         receiveTask?.cancel()
         receiveTask = nil
         webSocketTask = nil
         guard shouldAutoReconnect, let host = targetHost else {
+            isSilentReconnecting = false
+            stopLocalClock()
             connectionState = .error(error.localizedDescription)
             return
         }
@@ -1110,6 +1236,8 @@ public final class JellySyncClient: ObservableObject {
         if elapsed >= Self.reconnectTimeoutSeconds {
             print("[JellySync] Reconnect timed out after \(Int(Self.reconnectTimeoutSeconds))s; switching to offline.")
             shouldAutoReconnect = false
+            isSilentReconnecting = false
+            stopLocalClock()
             reconnectTask?.cancel()
             reconnectTask = nil
             reconnectStartedAt = nil
@@ -1118,11 +1246,20 @@ public final class JellySyncClient: ObservableObject {
             return
         }
 
+        let wasConnected = connectionState.isConnected || isSilentReconnecting
+        let useSilentGrace = wasConnected && elapsed < Self.silentReconnectGraceSeconds
         let rawDelay = Self.reconnectBackoffSeconds[min(reconnectAttempt, Self.reconnectBackoffSeconds.count - 1)]
-        let delay = min(rawDelay, max(0.5, Self.reconnectTimeoutSeconds - elapsed))
+        let delay = min(rawDelay, max(0.2, Self.reconnectTimeoutSeconds - elapsed))
         reconnectAttempt += 1
-        let remaining = max(1, Int((Self.reconnectTimeoutSeconds - elapsed).rounded()))
-        connectionState = .connecting("\(targetDisplayName) (reconnecting, \(remaining)s)")
+
+        if useSilentGrace {
+            isSilentReconnecting = true
+        } else {
+            isSilentReconnecting = false
+            stopLocalClock()
+            let remaining = max(1, Int((Self.reconnectTimeoutSeconds - elapsed).rounded()))
+            connectionState = .connecting("\(targetDisplayName) (reconnecting, \(remaining)s)")
+        }
 
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor [weak self] in
@@ -1132,13 +1269,22 @@ public final class JellySyncClient: ObservableObject {
             if currentElapsed >= Self.reconnectTimeoutSeconds {
                 print("[JellySync] Reconnect timed out after \(Int(Self.reconnectTimeoutSeconds))s; switching to offline.")
                 self.shouldAutoReconnect = false
+                self.isSilentReconnecting = false
+                self.stopLocalClock()
                 self.reconnectTask = nil
                 self.reconnectStartedAt = nil
                 self.reconnectAttempt = 0
                 self.connectionState = .disconnected
                 return
             }
-            self.openWebSocket(host: host, port: self.targetPort, passcode: self.activePasscode)
+            let stillSilent = self.isSilentReconnecting && currentElapsed < Self.silentReconnectGraceSeconds
+            if !stillSilent && self.isSilentReconnecting {
+                self.isSilentReconnecting = false
+                self.stopLocalClock()
+                let rem = max(1, Int((Self.reconnectTimeoutSeconds - currentElapsed).rounded()))
+                self.connectionState = .connecting("\(self.targetDisplayName) (reconnecting, \(rem)s)")
+            }
+            self.openWebSocket(host: host, port: self.targetPort, passcode: self.activePasscode, silent: stillSilent)
         }
     }
 
@@ -1169,6 +1315,7 @@ public final class JellySyncClient: ObservableObject {
             store.saveCachedSetlist(decoded)
             if stageSource == .live {
                 applySongMetadataDefaults()
+                updateSectionBarProgress()
             }
 
             for song in decoded.songs {
@@ -1338,8 +1485,11 @@ public final class JellySyncClient: ObservableObject {
         clockTask?.cancel()
         clockTask = nil
         clockAnchor = nil
+        transportClock.resetTimeAnchor()
         if transportClock.sectionBar != 0 { transportClock.sectionBar = 0 }
         if transportClock.sectionTotalBars != 0 { transportClock.sectionTotalBars = 0 }
+        if transportClock.activeSectionStartTime != nil { transportClock.activeSectionStartTime = nil }
+        if transportClock.activeSectionDuration != nil { transportClock.activeSectionDuration = nil }
     }
 
     private func updateSectionBarProgress() {
@@ -1348,24 +1498,55 @@ public final class JellySyncClient: ObservableObject {
               stageSource == .live,
               let song = currentViewedSong,
               let secId = activeSectionId,
-              let sec = song.sections.first(where: { $0.id == secId }),
-              let start = sec.startTime,
-              let end = sec.endTime,
-              end > start else {
+              let sec = song.sections.first(where: { $0.id == secId }) else {
+            if transportClock.sectionBar != 0 { transportClock.sectionBar = 0 }
+            if transportClock.sectionTotalBars != 0 { transportClock.sectionTotalBars = 0 }
+            if transportClock.activeSectionStartTime != nil { transportClock.activeSectionStartTime = nil }
+            if transportClock.activeSectionDuration != nil { transportClock.activeSectionDuration = nil }
+            return
+        }
+
+        if let start = sec.startTime, let end = sec.endTime, end > start {
+            let duration = end - start
+            if transportClock.activeSectionStartTime != start { transportClock.activeSectionStartTime = start }
+            if transportClock.activeSectionDuration != duration { transportClock.activeSectionDuration = duration }
+        } else {
+            if transportClock.activeSectionStartTime != nil { transportClock.activeSectionStartTime = nil }
+            if transportClock.activeSectionDuration != nil { transportClock.activeSectionDuration = nil }
+        }
+
+        let totalBars: Int
+        let currentSecBar: Int
+
+        if let startBar = sec.startBar, let barCount = sec.barCount, startBar > 0, barCount > 0 {
+            // Exact beat-grid bar coordinates from host (tempo-change & time-signature aware).
+            totalBars = max(1, barCount)
+            currentSecBar = max(1, min(totalBars, transportClock.bar - startBar + 1))
+        } else if let start = sec.startTime, let end = sec.endTime, end > start {
+            // Fallback for hosts that don't yet send startBar/barCount:
+            // Use time elapsed within THIS section (immune to earlier tempo/time-sig changes).
+            let bpm = liveBPM > 20 ? liveBPM : (song.bpm > 20 ? song.bpm : 120)
+            let tsNum = max(1, liveTimeSignatureNumerator)
+            let tsDen = max(1, liveTimeSignatureDenominator)
+            let barSec = (60.0 / bpm) * (4.0 / Double(tsDen)) * Double(tsNum)
+            guard barSec > 0 else { return }
+
+            totalBars = max(1, Int(((end - start) / barSec).rounded()))
+            if let anchor = clockAnchor, anchor.songId == song.songId {
+                let d = anchor.receivedAt.duration(to: .now)
+                let elapsed = max(0.0, Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18)
+                let estimatedTime = anchor.currentTime + elapsed
+                let elapsedInSection = max(0.0, estimatedTime - start)
+                currentSecBar = max(1, min(totalBars, Int(floor((elapsedInSection + 0.08) / barSec)) + 1))
+            } else {
+                let sectionStartBar = Int((start / barSec).rounded()) + 1
+                currentSecBar = max(1, min(totalBars, transportClock.bar - sectionStartBar + 1))
+            }
+        } else {
             if transportClock.sectionBar != 0 { transportClock.sectionBar = 0 }
             if transportClock.sectionTotalBars != 0 { transportClock.sectionTotalBars = 0 }
             return
         }
-
-        let bpm = liveBPM > 20 ? liveBPM : (song.bpm > 20 ? song.bpm : 120)
-        let tsNum = max(1, liveTimeSignatureNumerator)
-        let tsDen = max(1, liveTimeSignatureDenominator)
-        let barSec = (60.0 / bpm) * (4.0 / Double(tsDen)) * Double(tsNum)
-        guard barSec > 0 else { return }
-
-        let sectionStartBar = Int((start / barSec).rounded()) + 1
-        let totalBars = max(1, Int(((end - start) / barSec).rounded()))
-        let currentSecBar = max(1, min(totalBars, transportClock.bar - sectionStartBar + 1))
 
         if transportClock.sectionBar != currentSecBar { transportClock.sectionBar = currentSecBar }
         if transportClock.sectionTotalBars != totalBars { transportClock.sectionTotalBars = totalBars }
@@ -1442,6 +1623,9 @@ public final class JellySyncClient: ObservableObject {
                 let totalZeroBasedBeat = max(0, anchor.beat - 1) + beatsElapsed
                 let newBar = anchor.bar + (totalZeroBasedBeat / anchor.timeSigNumerator)
                 let newBeat = (totalZeroBasedBeat % anchor.timeSigNumerator) + 1
+                if transportClock.bar != newBar || transportClock.beat != newBeat {
+                    transportClock.lastBeatDate = Date()
+                }
                 if transportClock.bar != newBar { transportClock.bar = newBar }
                 if transportClock.beat != newBeat { transportClock.beat = newBeat }
                 updateSectionBarProgress()

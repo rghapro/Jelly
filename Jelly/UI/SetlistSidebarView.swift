@@ -65,7 +65,9 @@ struct SetlistSidebarView: View {
                     libraryTabContent
                 }
             }
+            .scrollContentBackground(.hidden)
         }
+        .background(JellyTheme.sidebarBackground(theme: syncClient.settings.stageTheme))
         .navigationTitle("Jelly")
         .sheet(isPresented: $isCreatingNewSet) {
             SetlistEditorSheetView(
@@ -147,7 +149,7 @@ struct SetlistSidebarView: View {
                 } label: {
                     Label("Reconnect to \(syncClient.lastKnownHostLabel)", systemImage: "arrow.clockwise")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(JellyTheme.pbBlue)
                 }
             }
 
@@ -159,7 +161,7 @@ struct SetlistSidebarView: View {
                     } label: {
                         Label("Return to Live Song", systemImage: "bolt.fill")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(JellyTheme.pbBlue)
                     }
                 }
             }
@@ -174,7 +176,9 @@ struct SetlistSidebarView: View {
                 ForEach(Array(visibleEntries.enumerated()), id: \.element.element.id) { displayIdx, entry in
                     let idx = entry.offset
                     let song = entry.element
+                    let theme = syncClient.settings.stageTheme
                     let isSelected = syncClient.stageSource == .live && idx == syncClient.viewedSongIndex
+                    let isLivePlaying = syncClient.connectionState.isConnected && idx == syncClient.liveSongIndex
                     Button {
                         if syncClient.stageSource != .live {
                             syncClient.returnToLive()
@@ -182,39 +186,52 @@ struct SetlistSidebarView: View {
                         syncClient.selectSong(at: idx)
                     } label: {
                         HStack(spacing: 10) {
-                            Text("\(displayIdx + 1)")
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20)
+                            ZStack {
+                                if isLivePlaying {
+                                    Circle()
+                                        .fill(JellyTheme.pbBlue)
+                                        .frame(width: 24, height: 24)
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white)
+                                } else {
+                                    Circle()
+                                        .fill(isSelected ? JellyTheme.pbBlue.opacity(0.28) : JellyTheme.controlFill(theme: theme))
+                                        .frame(width: 24, height: 24)
+                                    Text("\(displayIdx + 1)")
+                                        .font(.caption2.monospacedDigit().weight(.black))
+                                        .foregroundStyle(isSelected ? JellyTheme.pbBlue : .secondary)
+                                }
+                            }
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(song.title)
-                                    .font(.body.weight(isSelected ? .bold : .regular))
+                                    .font(.subheadline.weight(isSelected ? .heavy : .semibold))
                                     .foregroundStyle(syncClient.isSongSkipped(song) ? .secondary : .primary)
                                     .lineLimit(1)
-                                HStack(spacing: 8) {
-                                    Text("Key \(song.effectiveKey)")
+                                HStack(spacing: 6) {
+                                    Text(song.effectiveKey)
+                                        .foregroundStyle(isSelected ? JellyTheme.pbBlue : .secondary)
                                     Text("•")
                                     Text("\(JellySyncClient.formatBPM(song.bpm)) BPM")
                                     if !syncClient.songHasChart(song) {
                                         Text("• No Chart")
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(JellyTheme.pbAmberText)
                                     }
                                 }
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             }
 
                             Spacer()
-
-                            if syncClient.connectionState.isConnected && idx == syncClient.liveSongIndex {
-                                Image(systemName: "play.circle.fill")
-                                    .foregroundStyle(.cyan)
-                            }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                     }
-                    .listRowBackground(isSelected ? Color.accentColor.opacity(0.18) : nil)
+                    .listRowBackground(
+                        isSelected
+                            ? JellyTheme.pbBlue.opacity(0.16)
+                            : JellyTheme.cardBackground(theme: theme, isActive: false)
+                    )
                     .contextMenu {
                         if syncClient.songHasChart(song) {
                             Button {

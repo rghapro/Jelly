@@ -3,11 +3,30 @@ import PDFKit
 import PencilKit
 import JellyChartKit
 
+private enum JellySettingsTab: String, CaseIterable, Identifiable {
+    case chartAndDisplay = "Chart & Display"
+    case liveSyncAndParts = "Live Sync & Parts"
+    case storageAndAbout = "Storage & About"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .chartAndDisplay: return "music.note.list"
+        case .liveSyncAndParts: return "antenna.radiowaves.left.and.right"
+        case .storageAndAbout: return "internaldrive"
+        }
+    }
+}
+
 struct ChartStageView: View {
     @ObservedObject var syncClient: JellySyncClient
     let onOpenConnect: () -> Void
 
     @State private var isSettingsPopoverPresented: Bool = false
+    @State private var isFullSettingsPresented: Bool = false
+    @State private var isClearCacheConfirmPresented: Bool = false
+    @State private var selectedSettingsTab: JellySettingsTab = .chartAndDisplay
     @State private var isEditingInk: Bool = false
     @State private var scrollProxyTarget: UUID? = nil
     @State private var targetedDropColumn: Int? = nil
@@ -39,11 +58,11 @@ struct ChartStageView: View {
                 HStack(spacing: 8) {
                     Text("UP NEXT")
                         .font(.caption2.weight(.black))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.cyan)
-                        .clipShape(Capsule())
+                        .background(JellyTheme.pbBlue)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     Text("Now Playing: \(syncClient.liveSongSummary?.title ?? "Skipped Track") (Skipped)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
@@ -52,7 +71,7 @@ struct ChartStageView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
-                .background(Color.indigo.opacity(0.75))
+                .background(JellyTheme.pbBlue.opacity(0.22))
             }
 
             if !visibleSongEntries.isEmpty {
@@ -92,7 +111,29 @@ struct ChartStageView: View {
                 emptyStageView
             }
         }
-        .background(syncClient.settings.darkStageTheme ? Color.black : Color(white: 0.97))
+        .background(JellyTheme.stageBackground(theme: syncClient.settings.stageTheme))
+        .sheet(isPresented: $isFullSettingsPresented) {
+            if #available(iOS 18.0, *) {
+                fullSettingsSheet
+                    .frame(minWidth: 680, idealWidth: 720, minHeight: 560, idealHeight: 620)
+                    .presentationSizing(.fitted)
+            } else {
+                fullSettingsSheet
+                    .frame(minWidth: 680, idealWidth: 720, minHeight: 560, idealHeight: 620)
+            }
+        }
+        .confirmationDialog(
+            "Clear Cached Live Charts?",
+            isPresented: $isClearCacheConfirmPresented,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Cached Charts", role: .destructive) {
+                syncClient.clearLiveCache()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the last synced live setlist from this iPad. Your Library, Custom Sets, and Pencil notes are kept.")
+        }
         .focusable()
         .onKeyPress(.downArrow) {
             advanceSong(by: 1)
@@ -162,58 +203,61 @@ struct ChartStageView: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(Color.cyan.opacity(0.85))
+                    .background(JellyTheme.pbBlue.opacity(0.88))
                 }
 
                 ZStack {
                     if pageChart.sourceFormat == .pdf, let pdfData = syncClient.pdfData(for: pageSong) {
                         PDFChartRepresentable(
                             songId: pageSong.songId,
+                            drawingKey: pageDrawingKey,
                             pdfData: pdfData,
                             chart: pageChart,
                             resolvedSections: resolvedSections,
                             activeSectionId: isLiveFollowedPage ? syncClient.activeSectionId : nil,
                             manualScrollTarget: isViewedPage ? scrollProxyTarget : nil,
+                            showAnnotations: syncClient.settings.showAnnotations,
+                            isEditingInk: isEditingInk && isViewedPage,
+                            invertColors: syncClient.settings.isPdfInverted(for: pageSong.songId),
                             onClearManualScroll: { scrollProxyTarget = nil }
                         )
                     } else if pageChart.sourceFormat == .musicXml, let xmlData = syncClient.musicXmlData(for: pageSong) {
-                        let rawDelta = pageBaseKey.semitones(to: pageLiveKey) - syncClient.settings.capo
+                        let pageCapo = syncClient.settings.effectiveCapo(for: pageSong.songId)
+                        let rawDelta = pageBaseKey.semitones(to: pageLiveKey) - pageCapo
                         let normalizedDelta = ((rawDelta % 12) + 12) % 12
                         let signedDelta = normalizedDelta > 6 ? normalizedDelta - 12 : normalizedDelta
                         let zoom = min(1.6, max(0.65, syncClient.settings.fontSize / 18.0))
                         MusicXmlStageContainer(
                             clock: syncClient.transportClock,
                             chartKey: pageDrawingKey,
+                            legacyFallbackSongId: pageSong.songId,
                             musicXmlData: xmlData,
                             chart: pageChart,
                             resolvedSections: resolvedSections,
                             transposeSemitones: signedDelta,
-                            darkTheme: syncClient.settings.darkStageTheme,
+                            darkTheme: syncClient.settings.stageTheme.isDark,
                             zoomScale: zoom,
                             activeSectionId: isLiveFollowedPage ? syncClient.activeSectionId : nil,
                             manualScrollTarget: isViewedPage ? scrollProxyTarget : nil,
+                            showAnnotations: syncClient.settings.showAnnotations,
+                            isEditingInk: isEditingInk && isViewedPage,
                             onClearManualScroll: { scrollProxyTarget = nil }
                         )
                     } else {
                         structuredChartScrollView(
                             songId: pageSong.songId,
+                            drawingKey: pageDrawingKey,
                             groupedSections: groupedSections,
                             baseKey: pageBaseKey,
                             targetKey: pageLiveKey,
+                            capo: syncClient.settings.effectiveCapo(for: pageSong.songId),
                             notationMode: syncClient.settings.effectiveNotationMode(for: pageSong.songId),
+                            showAnnotations: syncClient.settings.showAnnotations,
+                            isEditingInk: isEditingInk && isViewedPage,
                             isLiveActive: isLiveFollowedPage,
                             isViewedPage: isViewedPage
                         )
                         .id(pageDrawingKey)
-                    }
-
-                    if syncClient.settings.showAnnotations {
-                        PencilAnnotationOverlay(
-                            drawingKey: pageDrawingKey,
-                            legacyFallbackSongId: pageSong.songId,
-                            isEditingInk: isEditingInk && isViewedPage
-                        )
-                        .allowsHitTesting(isEditingInk && isViewedPage)
                     }
                 }
             }
@@ -244,11 +288,13 @@ struct ChartStageView: View {
     // MARK: - Header Bar
 
     private var stageHeaderBar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            // Row 1: Title + Capped Chart Switcher + Actions (fixed 32pt height)
-            HStack(spacing: 12) {
+        let theme = syncClient.settings.stageTheme
+        let dark = theme.isDark
+        return VStack(alignment: .leading, spacing: 8) {
+            // Row 1: Title + Capped Chart Switcher + Hardware Controls (fixed 38pt height)
+            HStack(spacing: 8) {
                 Text(song?.title ?? "Jelly Charts")
-                    .font(.title3.bold())
+                    .font(.system(size: 24, weight: .heavy))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(1)
@@ -299,33 +345,63 @@ struct ChartStageView: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.bold))
+                                .font(.caption.weight(.bold))
                         }
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: 180)
-                        .background(Color.primary.opacity(0.08))
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: 200)
+                        .background(JellyTheme.controlFill(theme: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                        )
                     }
                 }
 
                 if let song, syncClient.currentViewedChart?.sourceFormat == .structured {
                     let activeNotation = syncClient.settings.effectiveNotationMode(for: song.songId)
+                    let isNns = activeNotation == .nashvilleNumbers
                     Button {
-                        let nextMode: ChordNotationMode = activeNotation == .nashvilleNumbers ? .chords : .nashvilleNumbers
+                        let nextMode: ChordNotationMode = isNns ? .chords : .nashvilleNumbers
                         syncClient.settings.setNotationMode(nextMode, for: song.songId)
                     } label: {
-                        Text(activeNotation == .nashvilleNumbers ? "123" : "Chords")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(activeNotation == .nashvilleNumbers ? Color.cyan : .primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(activeNotation == .nashvilleNumbers ? Color.cyan.opacity(0.18) : Color.primary.opacity(0.08))
-                            .clipShape(Capsule())
+                        Text(isNns ? "123" : "CHORDS")
+                            .font(.subheadline.weight(.black))
+                            .foregroundStyle(isNns ? JellyTheme.pbBlue : .primary)
+                            .frame(width: 82)
+                            .padding(.vertical, 7)
+                            .background(isNns ? JellyTheme.pbBlue.opacity(0.18) : JellyTheme.controlFill(theme: theme))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isNns ? JellyTheme.pbBlue.opacity(0.6) : JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                            )
                     }
                     .help("Toggle Chords / Nashville Numbers for this song")
+                } else if let song, syncClient.currentViewedChart?.sourceFormat == .pdf {
+                    let isInverted = syncClient.settings.isPdfInverted(for: song.songId)
+                    Button {
+                        syncClient.settings.setPdfInverted(!isInverted, for: song.songId)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "circle.lefthalf.filled")
+                            Text("INVERT")
+                        }
+                        .font(.subheadline.weight(.black))
+                        .foregroundStyle(isInverted ? JellyTheme.pbBlue : .primary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(isInverted ? JellyTheme.pbBlue.opacity(0.18) : JellyTheme.controlFill(theme: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isInverted ? JellyTheme.pbBlue.opacity(0.6) : JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                        )
+                    }
+                    .help("Invert PDF colors for this song")
                 }
 
                 if song != nil {
@@ -333,8 +409,15 @@ struct ChartStageView: View {
                         isEditingInk.toggle()
                     } label: {
                         Image(systemName: isEditingInk ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
-                            .font(.title3)
-                            .foregroundStyle(isEditingInk ? .orange : .primary)
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(isEditingInk ? JellyTheme.pbAmberText : .primary)
+                            .frame(width: 36, height: 34)
+                            .background(isEditingInk ? JellyTheme.pbAmber.opacity(0.20) : JellyTheme.controlFill(theme: theme))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isEditingInk ? JellyTheme.pbAmber.opacity(0.6) : JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                            )
                     }
                     .help("Toggle Apple Pencil Annotations")
                 }
@@ -343,64 +426,114 @@ struct ChartStageView: View {
                     isSettingsPopoverPresented = true
                 } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.title3)
+                        .font(.body.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 34)
+                        .background(JellyTheme.controlFill(theme: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                        )
                 }
                 .popover(isPresented: $isSettingsPopoverPresented) {
-                    musicianSettingsPopover
+                    quickSettingsPopover
                 }
             }
-            .frame(height: 32)
+            .frame(height: 38)
 
-            // Row 2: Full-Width Metadata Row (fixed 26pt height — zero jump when pills appear/hide)
+            // Row 2: Hardware Readout Strip (fixed 34pt height)
             HStack(spacing: 10) {
-                Text(formattedKeyBadge)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.cyan)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 5) {
+                    Text("KEY")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(JellyTheme.mutedText(theme: theme))
+                    Text(formattedKeyReadout)
+                        .font(.subheadline.weight(.black))
+                        .foregroundStyle(JellyTheme.pbBlue)
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(JellyTheme.readoutFill(theme: theme))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                )
+
                 if syncClient.liveBPM > 0 {
+                    let defaultTS = song.map { "\(max(1, $0.timeSignatureNumerator))/\(max(1, $0.timeSignatureDenominator))" } ?? ""
+                    let isTimeSigChanged = !defaultTS.isEmpty && !syncClient.liveTimeSignature.isEmpty && syncClient.liveTimeSignature != defaultTS
                     Text("\(JellySyncClient.formatBPM(syncClient.liveBPM)) BPM • \(syncClient.liveTimeSignature)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.monospacedDigit().weight(.bold))
+                        .foregroundStyle(isTimeSigChanged ? (dark ? JellyTheme.pbAmberText : JellyTheme.pbGoldChordLight) : (dark ? Color(white: 0.78) : .secondary))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(isTimeSigChanged ? JellyTheme.pbAmber.opacity(0.22) : JellyTheme.readoutFill(theme: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isTimeSigChanged ? JellyTheme.pbAmber.opacity(0.65) : JellyTheme.controlBorder(theme: theme), lineWidth: isTimeSigChanged ? 1.5 : 1)
+                        )
+                        .animation(.easeInOut(duration: 0.15), value: isTimeSigChanged)
                 }
                 if !syncClient.isShowingLookaheadForSkippedSong {
-                    TransportBeatBadge(clock: syncClient.transportClock)
+                    TransportBeatBadge(
+                        clock: syncClient.transportClock,
+                        showBarBeatPill: syncClient.settings.showBarBeatPill,
+                        showSectionBarPill: syncClient.settings.showSectionBarPill
+                    )
                 }
                 if syncClient.isLoopActive {
-                    Label(syncClient.loopMode == "infinite" ? "∞ Loop" : "1x Loop", systemImage: "repeat")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
+                    Label(syncClient.loopMode == "infinite" ? "∞ LOOP" : "1X LOOP", systemImage: "repeat")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(JellyTheme.pbAmberText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(JellyTheme.pbAmber.opacity(0.18))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(JellyTheme.pbAmber.opacity(0.55), lineWidth: 1)
+                        )
                 }
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 26)
+            .frame(height: 34)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        .padding(.vertical, 11)
+        .background(JellyTheme.headerBackground(theme: theme))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(JellyTheme.divider(theme: theme))
+                .frame(height: 1)
+        }
     }
 
-    private var formattedKeyBadge: String {
-        if syncClient.settings.effectiveNotationMode(for: song?.songId) == .nashvilleNumbers {
-            return "Key: \(effectiveLiveKey.displayName) (NNS)"
+    private var formattedKeyReadout: String {
+        let activeCapo = syncClient.settings.effectiveCapo(for: song?.songId)
+        if syncClient.settings.effectiveNotationMode(for: song?.songId) != .nashvilleNumbers,
+           activeCapo > 0 {
+            let shapeKey = effectiveLiveKey.transposed(bySemitones: -activeCapo)
+            return "\(effectiveLiveKey.displayName) (Capo \(activeCapo) → \(shapeKey.displayName))"
         }
-        if syncClient.settings.capo > 0 {
-            let shapeKey = effectiveLiveKey.transposed(bySemitones: -syncClient.settings.capo)
-            return "Key: \(effectiveLiveKey.displayName) (Capo \(syncClient.settings.capo) → \(shapeKey.displayName))"
-        }
-        return "Key: \(effectiveLiveKey.displayName)"
+        return effectiveLiveKey.displayName
     }
 
     // MARK: - Section Pills Strip
 
     private func sectionPillsStrip(_ resolved: [ResolvedChartSection], isLiveActive: Bool = true) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        let theme = syncClient.settings.stageTheme
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
                 ForEach(resolved) { item in
                     let isActive = isLiveActive && syncClient.activeSectionId == item.arrangementSection.id
                     let isEnqueued = isLiveActive && syncClient.enqueuedSectionId == item.arrangementSection.id
@@ -411,19 +544,19 @@ struct ChartStageView: View {
                         scrollProxyTarget = item.arrangementSection.id
                     } label: {
                         Text(item.arrangementSection.abbreviation)
-                            .font(.caption.weight(.bold))
+                            .font(.caption.weight(.black))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 5)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(pillColor.opacity(isActive ? 1.0 : 0.45))
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(pillColor.opacity(isActive ? 1.0 : 0.42))
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: 5)
                                     .stroke(
-                                        isEnqueued ? Color.orange : (isActive ? Color.white : (isNext ? Color.cyan : Color.clear)),
-                                        lineWidth: isEnqueued || isActive ? 2.5 : 1.5
+                                        isEnqueued ? JellyTheme.pbAmber : (isActive ? Color.white : (isNext ? JellyTheme.pbBlue : Color.clear)),
+                                        lineWidth: isEnqueued || isActive ? 2 : 1.5
                                     )
                             )
                     }
@@ -433,7 +566,12 @@ struct ChartStageView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-        .background(Color.black.opacity(syncClient.settings.darkStageTheme ? 0.25 : 0.05))
+        .background(JellyTheme.roadmapBackground(theme: theme))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(JellyTheme.divider(theme: theme))
+                .frame(height: 1)
+        }
     }
 
     // MARK: - Structured Chart Body
@@ -494,10 +632,14 @@ struct ChartStageView: View {
 
     private func structuredChartScrollView(
         songId: UUID,
+        drawingKey: String,
         groupedSections: [GroupedChartSection],
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        capo: Int,
         notationMode: ChordNotationMode,
+        showAnnotations: Bool,
+        isEditingInk: Bool,
         isLiveActive: Bool = true,
         isViewedPage: Bool = true
     ) -> some View {
@@ -514,6 +656,7 @@ struct ChartStageView: View {
                                 allGroups: groupedSections,
                                 baseKey: baseKey,
                                 targetKey: targetKey,
+                                capo: capo,
                                 notationMode: notationMode,
                                 isLiveActive: isLiveActive
                             )
@@ -524,6 +667,7 @@ struct ChartStageView: View {
                                 allGroups: groupedSections,
                                 baseKey: baseKey,
                                 targetKey: targetKey,
+                                capo: capo,
                                 notationMode: notationMode,
                                 isLiveActive: isLiveActive
                             )
@@ -531,14 +675,25 @@ struct ChartStageView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(groupedSections) { group in
-                                sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
+                                sectionCard(group, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode, isLiveActive: isLiveActive)
                                     .id(group.id)
                             }
                         }
                     }
                 }
                 .padding(.horizontal, 20)
+                .overlay {
+                    if showAnnotations {
+                        PencilAnnotationOverlay(
+                            drawingKey: drawingKey,
+                            legacyFallbackSongId: songId,
+                            isEditingInk: isEditingInk
+                        )
+                        .allowsHitTesting(isEditingInk)
+                    }
+                }
             }
+            .scrollDisabled(isEditingInk && !UIPencilInteraction.prefersPencilOnlyDrawing)
             .contentMargins(.vertical, 18, for: .scrollContent)
             .onAppear {
                 if isLiveActive, syncClient.isFollowingLive, let activeId = syncClient.activeSectionId {
@@ -566,16 +721,17 @@ struct ChartStageView: View {
         allGroups: [GroupedChartSection],
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        capo: Int,
         notationMode: ChordNotationMode,
         isLiveActive: Bool = true
     ) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(groups) { group in
                 if isEditingInk {
-                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
+                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode, isLiveActive: isLiveActive)
                         .id(group.id)
                 } else {
-                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode, isLiveActive: isLiveActive)
+                    sectionCard(group, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode, isLiveActive: isLiveActive)
                         .id(group.id)
                         .draggable(group.id.uuidString)
                 }
@@ -584,13 +740,13 @@ struct ChartStageView: View {
         .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
         .padding(4)
         .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(targetedDropColumn == columnIndex ? Color.cyan.opacity(0.08) : Color.clear)
+            RoundedRectangle(cornerRadius: 10)
+                .fill(targetedDropColumn == columnIndex ? JellyTheme.pbBlue.opacity(0.08) : Color.clear)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    targetedDropColumn == columnIndex ? Color.cyan.opacity(0.7) : Color.clear,
+                    targetedDropColumn == columnIndex ? JellyTheme.pbBlue.opacity(0.75) : Color.clear,
                     style: StrokeStyle(lineWidth: 2, dash: [6, 4])
                 )
         )
@@ -629,26 +785,34 @@ struct ChartStageView: View {
         _ group: GroupedChartSection,
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        capo: Int,
         notationMode: ChordNotationMode,
         isLiveActive: Bool = true
     ) -> some View {
+        let theme = syncClient.settings.stageTheme
         let isActive = isLiveActive && group.contains(arrangementSectionId: syncClient.activeSectionId)
         let isEnqueued = isLiveActive && group.contains(arrangementSectionId: syncClient.enqueuedSectionId)
-        let accent = Color(hex: group.primaryArrangementSection.colorHex) ?? .cyan
+        let accent = Color(hex: group.primaryArrangementSection.colorHex) ?? JellyTheme.pbBlue
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 0) {
+            // Card Header Bar (PeanutButter studio style)
             HStack(spacing: 8) {
                 Text(group.primaryArrangementSection.name.uppercased())
-                    .font(.system(size: max(12, syncClient.settings.fontSize * 0.72), weight: .heavy))
+                    .font(.system(size: max(12, syncClient.settings.fontSize * 0.68), weight: .black))
+                    .tracking(0.6)
                     .foregroundStyle(accent)
                 if let sliceLabel = group.sliceLabel {
                     Text(sliceLabel)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.orange)
+                        .font(.caption2.weight(.black))
+                        .foregroundStyle(JellyTheme.pbAmberText)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.18))
-                        .clipShape(Capsule())
+                        .background(JellyTheme.pbAmber.opacity(0.18))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(JellyTheme.pbAmber.opacity(0.5), lineWidth: 1)
+                        )
                 }
                 if group.spanCount > 1 {
                     if isActive, let partIdx = group.activePartIndex(for: syncClient.activeSectionId) {
@@ -658,15 +822,15 @@ struct ChartStageView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(accent)
-                            .clipShape(Capsule())
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                     } else {
                         Text("×\(group.spanCount)")
                             .font(.caption2.weight(.bold).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.2))
-                            .clipShape(Capsule())
+                            .background(JellyTheme.controlFill(theme: theme))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                 }
                 if isEnqueued {
@@ -675,36 +839,60 @@ struct ChartStageView: View {
                         .foregroundStyle(.black)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.orange)
-                        .clipShape(Capsule())
+                        .background(JellyTheme.pbAmber)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 Spacer()
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(JellyTheme.cardHeaderBackground(theme: theme, accent: accent, isActive: isActive))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(isActive ? accent.opacity(0.35) : JellyTheme.divider(theme: theme))
+                    .frame(height: 1)
+            }
 
-            if let chartSection = group.chartSection {
-                ForEach(chartSection.lines) { line in
-                    chartLineView(line, baseKey: baseKey, targetKey: targetKey, notationMode: notationMode)
+            VStack(alignment: .leading, spacing: 10) {
+                if let chartSection = group.chartSection {
+                    ForEach(chartSection.lines) { line in
+                        chartLineView(line, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode)
+                    }
+                } else {
+                    Text("—")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Text("—")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if isActive && syncClient.settings.showSectionProgressFill {
+                    SectionProgressFillBackground(
+                        clock: syncClient.transportClock,
+                        fillColor: JellyTheme.sectionProgressFillColor(
+                            theme: theme,
+                            accent: accent,
+                            style: syncClient.settings.sectionProgressColorStyle,
+                            intensityPercent: syncClient.settings.sectionProgressFillIntensity
+                        )
+                    )
+                }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(syncClient.settings.darkStageTheme ? Color.white.opacity(isActive ? 0.12 : 0.07) : Color.black.opacity(isActive ? 0.06 : 0.02))
+            RoundedRectangle(cornerRadius: 8)
+                .fill(JellyTheme.cardBackground(theme: theme, isActive: isActive))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: 8)
                 .stroke(
-                    isEnqueued ? Color.orange : (isActive ? accent : (syncClient.settings.darkStageTheme ? Color.white.opacity(0.14) : Color.black.opacity(0.08))),
+                    isEnqueued ? JellyTheme.pbAmber : (isActive ? accent : JellyTheme.divider(theme: theme)),
                     lineWidth: isEnqueued || isActive ? 2 : 1
                 )
         )
-        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder
@@ -712,10 +900,11 @@ struct ChartStageView: View {
         _ line: ChartLine,
         baseKey: MusicalKey? = nil,
         targetKey: MusicalKey? = nil,
+        capo: Int,
         notationMode: ChordNotationMode
     ) -> some View {
         let fontSize = syncClient.settings.fontSize
-        let chordColor = syncClient.settings.darkStageTheme ? Color(red: 0.99, green: 0.78, blue: 0.28) : Color(red: 0.76, green: 0.38, blue: 0.02)
+        let chordColor = syncClient.settings.stageTheme.isDark ? JellyTheme.pbGoldChordDark : JellyTheme.pbGoldChordLight
         let resolvedBaseKey = baseKey ?? chartBaseKey
         let resolvedTargetKey = targetKey ?? effectiveLiveKey
 
@@ -750,7 +939,7 @@ struct ChartStageView: View {
                             raw,
                             fromKey: resolvedBaseKey,
                             toKey: resolvedTargetKey,
-                            capo: syncClient.settings.capo,
+                            capo: capo,
                             notation: notationMode,
                             accidentalPreference: syncClient.settings.accidentalPreference
                         )
@@ -760,14 +949,200 @@ struct ChartStageView: View {
         }
     }
 
-    // MARK: - Settings Popover & Empty State
+    // MARK: - Quick Settings Popover & Full Settings Sheet
 
-    private var musicianSettingsPopover: some View {
-        Form {
-            Section("Chords & Capo") {
+    private var quickSettingsPopover: some View {
+        let theme = syncClient.settings.stageTheme
+        let rowBg = JellyTheme.modalCardBackground(theme: theme)
+        return Form {
+            Section("Quick Settings") {
+                if let songId = song?.songId {
+                    let currentCapo = syncClient.settings.effectiveCapo(for: songId)
+                    Stepper(value: Binding(
+                        get: { currentCapo },
+                        set: { syncClient.settings.setCapo($0, for: songId) }
+                    ), in: 0...7) {
+                        Text("Capo: \(currentCapo)")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Text Size")
+                        Spacer()
+                        Text("\(Int(syncClient.settings.fontSize)) pt")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    ResettableSlider(
+                        value: $syncClient.settings.fontSize,
+                        defaultValue: 18.0,
+                        range: 13...30
+                    )
+                    .frame(height: 36)
+                }
+
+                Picker("Display", selection: $syncClient.settings.displayMode) {
+                    Text("Chords + Lyrics").tag(ChartDisplayMode.chordsAndLyrics)
+                    Text("Chords Only").tag(ChartDisplayMode.chordsOnly)
+                    Text("Lyrics Only").tag(ChartDisplayMode.lyricsOnly)
+                }
+
+                Picker("Theme", selection: Binding(
+                    get: { syncClient.settings.stageTheme },
+                    set: { newTheme in
+                        syncClient.settings.stageTheme = newTheme
+                        syncClient.settings.darkStageTheme = newTheme.isDark
+                    }
+                )) {
+                    ForEach(StageTheme.allCases, id: \.self) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+
+                Toggle("2-Column Layout", isOn: $syncClient.settings.twoColumnLayout)
+                Toggle("Show Pencil Notes", isOn: $syncClient.settings.showAnnotations)
+                if let songId = song?.songId, syncClient.currentViewedChart?.sourceFormat == .pdf {
+                    Toggle("Invert PDF Colors", isOn: Binding(
+                        get: { syncClient.settings.isPdfInverted(for: songId) },
+                        set: { syncClient.settings.setPdfInverted($0, for: songId) }
+                    ))
+                }
+
+                Button {
+                    isSettingsPopoverPresented = false
+                    DispatchQueue.main.async {
+                        isFullSettingsPresented = true
+                    }
+                } label: {
+                    HStack {
+                        Label("Settings...", systemImage: "gearshape.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(JellyTheme.pbBlue)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listRowBackground(rowBg)
+        }
+        .scrollContentBackground(.hidden)
+        .scrollDisabled(true)
+        .contentMargins(.top, 12, for: .scrollContent)
+        .background(JellyTheme.modalBackground(theme: theme))
+        .frame(width: 320, height: 475)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
+        .tint(JellyTheme.pbBlue)
+    }
+
+    private var fullSettingsSheet: some View {
+        let theme = syncClient.settings.stageTheme
+        return VStack(spacing: 0) {
+            // Header
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(JellyTheme.pbBlue)
+                    Text("Settings")
+                        .font(.headline.weight(.bold))
+                }
+                Spacer()
+                Button("Done") {
+                    isFullSettingsPresented = false
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(JellyTheme.modalHeaderBackground(theme: theme))
+
+            Rectangle()
+                .fill(JellyTheme.divider(theme: theme))
+                .frame(height: 1)
+
+            // Sidebar + Detail Pane
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(JellySettingsTab.allCases) { tab in
+                        let isSelected = selectedSettingsTab == tab
+                        Button {
+                            selectedSettingsTab = tab
+                        } label: {
+                            HStack(spacing: 9) {
+                                Image(systemName: tab.icon)
+                                    .font(.subheadline)
+                                    .frame(width: 18)
+                                Text(tab.rawValue)
+                                    .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 0)
+                            }
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
+                            .background(isSelected ? JellyTheme.pbBlue : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(12)
+                .frame(width: 204)
+                .background(JellyTheme.modalSidebarBackground(theme: theme))
+
+                Rectangle()
+                    .fill(JellyTheme.divider(theme: theme))
+                    .frame(width: 1)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        switch selectedSettingsTab {
+                        case .chartAndDisplay:
+                            chartAndDisplayTab(theme: theme)
+                        case .liveSyncAndParts:
+                            liveSyncAndPartsTab(theme: theme)
+                        case .storageAndAbout:
+                            storageAndAboutTab(theme: theme)
+                        }
+                    }
+                    .padding(20)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(JellyTheme.modalBackground(theme: theme))
+            }
+        }
+        .preferredColorScheme(theme.isDark ? .dark : .light)
+        .tint(JellyTheme.pbBlue)
+    }
+
+    @ViewBuilder
+    private func settingsCard<Content: View>(title: String, theme: StageTheme, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.black))
+                .foregroundStyle(JellyTheme.mutedText(theme: theme))
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(JellyTheme.modalCardBackground(theme: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(JellyTheme.controlBorder(theme: theme), lineWidth: 1))
+    }
+
+    private func chartAndDisplayTab(theme: StageTheme) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            settingsCard(title: "Notation & Capo", theme: theme) {
                 if let songId = song?.songId {
                     HStack {
                         Text("This Song")
+                            .font(.subheadline.weight(.semibold))
                         Spacer()
                         if syncClient.settings.notationModeOverridesBySongId[songId] != nil {
                             Button("Reset") {
@@ -786,116 +1161,229 @@ struct ChartStageView: View {
                     .pickerStyle(.segmented)
                 }
 
-                Picker("Default (All Songs)", selection: $syncClient.settings.notationMode) {
-                    Text("Chords").tag(ChordNotationMode.chords)
-                    Text("Nashville Numbers").tag(ChordNotationMode.nashvilleNumbers)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Default (All Songs)")
+                        .font(.subheadline.weight(.semibold))
+                    Picker("Default (All Songs)", selection: $syncClient.settings.notationMode) {
+                        Text("Chords").tag(ChordNotationMode.chords)
+                        Text("Numbers").tag(ChordNotationMode.nashvilleNumbers)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
-                Stepper("Capo: \(syncClient.settings.capo)", value: $syncClient.settings.capo, in: 0...7)
+                if let songId = song?.songId {
+                    let currentCapo = syncClient.settings.effectiveCapo(for: songId)
+                    Stepper(value: Binding(
+                        get: { currentCapo },
+                        set: { syncClient.settings.setCapo($0, for: songId) }
+                    ), in: 0...7) {
+                        Text("Capo (This Song): \(currentCapo)")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
 
-                Picker("Accidentals", selection: $syncClient.settings.accidentalPreference) {
-                    Text("Auto").tag(AccidentalPreference.auto)
-                    Text("Flats (b)").tag(AccidentalPreference.flats)
-                    Text("Sharps (#)").tag(AccidentalPreference.sharps)
+                HStack {
+                    Text("Accidentals")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Picker("Accidentals", selection: $syncClient.settings.accidentalPreference) {
+                        Text("Auto").tag(AccidentalPreference.auto)
+                        Text("Flats (b)").tag(AccidentalPreference.flats)
+                        Text("Sharps (#)").tag(AccidentalPreference.sharps)
+                    }
                 }
             }
 
-            Section("Layout") {
-                Picker("Display", selection: $syncClient.settings.displayMode) {
-                    Text("Chords + Lyrics").tag(ChartDisplayMode.chordsAndLyrics)
-                    Text("Chords Only").tag(ChartDisplayMode.chordsOnly)
-                    Text("Lyrics Only").tag(ChartDisplayMode.lyricsOnly)
+            settingsCard(title: "Layout, Theme & Pencil", theme: theme) {
+                HStack {
+                    Text("Display")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Picker("Display", selection: $syncClient.settings.displayMode) {
+                        Text("Chords + Lyrics").tag(ChartDisplayMode.chordsAndLyrics)
+                        Text("Chords Only").tag(ChartDisplayMode.chordsOnly)
+                        Text("Lyrics Only").tag(ChartDisplayMode.lyricsOnly)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Text Size")
+                        Text("Text Size (double-tap to reset)")
+                            .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text("\(Int(syncClient.settings.fontSize)) pt")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline.monospacedDigit().weight(.bold))
+                            .foregroundStyle(JellyTheme.pbBlue)
                     }
-                    ResettableTextSizeSlider(
+                    ResettableSlider(
                         value: $syncClient.settings.fontSize,
                         defaultValue: 18.0,
                         range: 13...30
                     )
-                    .frame(height: 30)
+                    .frame(height: 36)
                 }
 
                 Toggle("2-Column Layout", isOn: $syncClient.settings.twoColumnLayout)
+                    .font(.subheadline.weight(.semibold))
                 if syncClient.settings.twoColumnLayout,
                    let songId = song?.songId,
                    syncClient.settings.columnOverridesBySongId[songId] != nil {
                     Button("Reset Column Layout", role: .destructive) {
                         syncClient.settings.columnOverridesBySongId.removeValue(forKey: songId)
                     }
+                    .font(.subheadline)
                 }
-                Toggle("Dark Stage Theme", isOn: $syncClient.settings.darkStageTheme)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Theme")
+                        .font(.subheadline.weight(.semibold))
+                    Picker("Theme", selection: Binding(
+                        get: { syncClient.settings.stageTheme },
+                        set: { newTheme in
+                            syncClient.settings.stageTheme = newTheme
+                            syncClient.settings.darkStageTheme = newTheme.isDark
+                        }
+                    )) {
+                        ForEach(StageTheme.allCases, id: \.self) { preset in
+                            Text(preset.displayName).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Toggle("Show Pencil Notes", isOn: $syncClient.settings.showAnnotations)
+                    .font(.subheadline.weight(.semibold))
+                if let songId = song?.songId, syncClient.currentViewedChart?.sourceFormat == .pdf {
+                    Toggle("Invert PDF Colors", isOn: Binding(
+                        get: { syncClient.settings.isPdfInverted(for: songId) },
+                        set: { syncClient.settings.setPdfInverted($0, for: songId) }
+                    ))
+                    .font(.subheadline.weight(.semibold))
+                }
+                Text("Apple Pencil drawing follows iPadOS Settings → Apple Pencil (“Only Draw with Apple Pencil”).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Section("Live Sync") {
-                Toggle("Skip Songs Without Charts", isOn: $syncClient.settings.skipSongsWithoutCharts)
-                Toggle("Auto-Save Synced Charts", isOn: $syncClient.settings.autoSaveSyncedChartsToLibrary)
-                HStack {
-                    Text("Preferred Part")
-                    Spacer()
-                    Menu {
-                        Button {
-                            syncClient.setPreferredPart(nil)
-                        } label: {
-                            HStack {
-                                Text("Chord Chart (Default)")
-                                if syncClient.settings.preferredPartName == nil {
-                                    Image(systemName: "checkmark")
+            settingsCard(title: "Section & Song Progress", theme: theme) {
+                Toggle("Bar & Beat Counter", isOn: $syncClient.settings.showBarBeatPill)
+                    .font(.subheadline.weight(.semibold))
+                Toggle("Section Bar Count", isOn: $syncClient.settings.showSectionBarPill)
+                    .font(.subheadline.weight(.semibold))
+                Toggle("Section Progress Fill", isOn: $syncClient.settings.showSectionProgressFill)
+                    .font(.subheadline.weight(.semibold))
+
+                if syncClient.settings.showSectionProgressFill {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Fill Color")
+                            .font(.subheadline.weight(.semibold))
+                        Picker("Fill Color", selection: $syncClient.settings.sectionProgressColorStyle) {
+                            ForEach(SectionProgressColorStyle.allCases, id: \.self) { style in
+                                Text(style.displayName).tag(style)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Fill Intensity (double-tap to reset)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("\(Int(syncClient.settings.sectionProgressFillIntensity))%")
+                                .font(.subheadline.monospacedDigit().weight(.bold))
+                                .foregroundStyle(JellyTheme.pbBlue)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(JellyTheme.pbBlue.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    syncClient.settings.sectionProgressFillIntensity = 8.0
                                 }
-                            }
                         }
-
-                        let setlistParts = syncClient.availableSetlistPartNames
-                        if !setlistParts.isEmpty {
-                            Section("In This Setlist") {
-                                ForEach(setlistParts, id: \.self) { name in
-                                    preferredPartMenuButton(name)
-                                }
-                            }
-                        }
-
-                        Divider()
-
-                        Menu("Strings") {
-                            ForEach(["Violin 1", "Violin 2", "Viola", "Cello", "Upright Bass", "Strings"], id: \.self) { name in
-                                preferredPartMenuButton(name)
-                            }
-                        }
-                        Menu("Brass") {
-                            ForEach(["Trumpet 1", "Trumpet 2", "Trombone", "French Horn", "Tuba", "Brass"], id: \.self) { name in
-                                preferredPartMenuButton(name)
-                            }
-                        }
-                        Menu("Woodwinds") {
-                            ForEach(["Flute", "Clarinet", "Oboe", "Alto Sax", "Tenor Sax", "Bari Sax", "Woodwinds"], id: \.self) { name in
-                                preferredPartMenuButton(name)
-                            }
-                        }
-                        Menu("Rhythm & Vocals") {
-                            ForEach(["Lead Sheet", "Piano", "Keys", "Vocals", "Acoustic Guitar", "Electric Guitar", "Bass", "Drums"], id: \.self) { name in
-                                preferredPartMenuButton(name)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(syncClient.settings.preferredPartName ?? "Chord Chart (Default)")
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                        }
-                        .foregroundStyle(.secondary)
+                        ResettableSlider(
+                            value: $syncClient.settings.sectionProgressFillIntensity,
+                            defaultValue: 8.0,
+                            range: 2...25
+                        )
+                        .frame(height: 36)
                     }
                 }
+            }
+        }
+    }
+
+    private func liveSyncAndPartsTab(theme: StageTheme) -> some View {
+        settingsCard(title: "Live Sync & Instrument Parts", theme: theme) {
+            Toggle("Skip Songs Without Charts", isOn: $syncClient.settings.skipSongsWithoutCharts)
+                .font(.subheadline.weight(.semibold))
+            Toggle("Auto-Save Synced Charts", isOn: $syncClient.settings.autoSaveSyncedChartsToLibrary)
+                .font(.subheadline.weight(.semibold))
+
+            HStack {
+                Text("Preferred Part")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Menu {
+                    Button {
+                        syncClient.setPreferredPart(nil)
+                    } label: {
+                        HStack {
+                            Text("Chord Chart (Default)")
+                            if syncClient.settings.preferredPartName == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+
+                    let setlistParts = syncClient.availableSetlistPartNames
+                    if !setlistParts.isEmpty {
+                        Section("In This Setlist") {
+                            ForEach(setlistParts, id: \.self) { name in
+                                preferredPartMenuButton(name)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Menu("Strings") {
+                        ForEach(["Violin 1", "Violin 2", "Viola", "Cello", "Upright Bass", "Strings"], id: \.self) { name in
+                            preferredPartMenuButton(name)
+                        }
+                    }
+                    Menu("Brass") {
+                        ForEach(["Trumpet 1", "Trumpet 2", "Trombone", "French Horn", "Tuba", "Brass"], id: \.self) { name in
+                            preferredPartMenuButton(name)
+                        }
+                    }
+                    Menu("Woodwinds") {
+                        ForEach(["Flute", "Clarinet", "Oboe", "Alto Sax", "Tenor Sax", "Bari Sax", "Woodwinds"], id: \.self) { name in
+                            preferredPartMenuButton(name)
+                        }
+                    }
+                    Menu("Rhythm & Vocals") {
+                        ForEach(["Lead Sheet", "Piano", "Keys", "Vocals", "Acoustic Guitar", "Electric Guitar", "Bass", "Drums"], id: \.self) { name in
+                            preferredPartMenuButton(name)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(syncClient.settings.preferredPartName ?? "Chord Chart (Default)")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(JellyTheme.pbBlue)
+                }
+            }
+
+            HStack {
+                Text("Auto-Link Flip")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
                 Picker("Auto-Link Flip", selection: $syncClient.settings.autoLinkLookaheadBeats) {
                     Text("On Beat 1").tag(0)
                     Text("1 Beat Early").tag(1)
@@ -903,7 +1391,36 @@ struct ChartStageView: View {
                 }
             }
         }
-        .frame(width: 320, height: 590)
+    }
+
+    private func storageAndAboutTab(theme: StageTheme) -> some View {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return VStack(alignment: .leading, spacing: 18) {
+            settingsCard(title: "Offline Cache", theme: theme) {
+                Text("Your Library, Custom Sets, and Pencil notes are always preserved when clearing cached live charts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button(role: .destructive) {
+                    isClearCacheConfirmPresented = true
+                } label: {
+                    Label("Clear Cached Live Charts", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+            }
+
+            settingsCard(title: "About", theme: theme) {
+                HStack {
+                    Text("Jelly Charts")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("v\(version) (\(build))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     private var shouldShowPreferredPartMenuActions: Bool {
@@ -963,64 +1480,144 @@ struct ChartStageView: View {
     }
 }
 
-// MARK: - Resettable Text Size Slider
+// MARK: - Resettable Slider
 
-private struct ResettableTextSizeSlider: UIViewRepresentable {
+private struct ResettableSlider: View {
     @Binding var value: Double
     let defaultValue: Double
     let range: ClosedRange<Double>
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(value: $value, defaultValue: defaultValue)
+    @State private var liveDragFraction: CGFloat? = nil
+    @State private var dragStartFraction: CGFloat? = nil
+    @State private var dragIgnoredAsVertical: Bool = false
+
+    private let thumbWidth: CGFloat = 34
+    private let thumbHeight: CGFloat = 22
+    private let hitWidth: CGFloat = 56
+    private let hitHeight: CGFloat = 40
+    private let trackHeight: CGFloat = 6
+
+    var body: some View {
+        GeometryReader { geo in
+            let span = max(1.0, range.upperBound - range.lowerBound)
+            let clamped = min(range.upperBound, max(range.lowerBound, value))
+            let committedFraction = CGFloat((clamped - range.lowerBound) / span)
+            let fraction = liveDragFraction ?? committedFraction
+            let usableWidth = max(1, geo.size.width - thumbWidth)
+            let thumbOffset = usableWidth * fraction
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.28))
+                    .frame(height: trackHeight)
+
+                Capsule()
+                    .fill(JellyTheme.pbBlue)
+                    .frame(width: max(trackHeight, thumbOffset + thumbWidth * 0.5), height: trackHeight)
+
+                ZStack {
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: thumbWidth, height: thumbHeight)
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.black.opacity(0.14), lineWidth: 0.5)
+                        )
+                        .shadow(color: .black.opacity(0.26), radius: 3, y: 1)
+                }
+                .frame(width: hitWidth, height: hitHeight)
+                .contentShape(Rectangle())
+                .offset(x: thumbOffset - (hitWidth - thumbWidth) * 0.5)
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 2, coordinateSpace: .named("sliderTrack"))
+                        .onChanged { drag in
+                            if dragStartFraction == nil && !dragIgnoredAsVertical {
+                                let dx = abs(drag.translation.width)
+                                let dy = abs(drag.translation.height)
+                                if dy > dx * 1.6 && dy > 5 {
+                                    dragIgnoredAsVertical = true
+                                    return
+                                }
+                                dragStartFraction = committedFraction
+                            }
+                            guard !dragIgnoredAsVertical, let startFrac = dragStartFraction else { return }
+
+                            let nextFrac = min(1, max(0, startFrac + drag.translation.width / usableWidth))
+                            liveDragFraction = nextFrac
+
+                            let rawValue = range.lowerBound + Double(nextFrac) * span
+                            let stepped = min(range.upperBound, max(range.lowerBound, rawValue.rounded()))
+                            if value != stepped {
+                                value = stepped
+                            }
+                        }
+                        .onEnded { _ in
+                            dragStartFraction = nil
+                            dragIgnoredAsVertical = false
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                liveDragFraction = nil
+                            }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(duration: 0.2)) {
+                        liveDragFraction = nil
+                        value = defaultValue
+                    }
+                }
+            }
+            .coordinateSpace(name: "sliderTrack")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(height: 36)
+    }
+}
+
+// MARK: - Isolated Section Progress Fill
+
+private struct SectionProgressFillBackground: View {
+    @ObservedObject var clock: JellyTransportClock
+    let fillColor: Color
+
+    var body: some View {
+        if clock.isPlaying {
+            TimelineView(.animation(paused: !clock.isPlaying)) { context in
+                let progress = currentProgress(at: context.date)
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(fillColor)
+                        .frame(width: max(0, geo.size.width * progress), height: geo.size.height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 
-    func makeUIView(context: Context) -> UISlider {
-        let slider = UISlider()
-        slider.minimumValue = Float(range.lowerBound)
-        slider.maximumValue = Float(range.upperBound)
-        slider.value = Float(value)
-        slider.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
-
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.cancelsTouchesInView = false
-        slider.addGestureRecognizer(doubleTap)
-        return slider
-    }
-
-    func updateUIView(_ slider: UISlider, context: Context) {
-        let target = Float(value)
-        if abs(slider.value - target) > 0.01 {
-            slider.setValue(target, animated: false)
-        }
-    }
-
-    final class Coordinator: NSObject {
-        @Binding var value: Double
-        let defaultValue: Double
-
-        init(value: Binding<Double>, defaultValue: Double) {
-            _value = value
-            self.defaultValue = defaultValue
+    private func currentProgress(at date: Date) -> CGFloat {
+        if let start = clock.activeSectionStartTime,
+           let duration = clock.activeSectionDuration,
+           duration > 0.05 {
+            let estimatedSongTime = clock.currentEstimatedSongTime(at: date)
+            return CGFloat(max(0.0, min(1.0, (estimatedSongTime - start) / duration)))
         }
 
-        @objc func valueChanged(_ sender: UISlider) {
-            let stepped = Double(sender.value.rounded())
-            if abs(Double(sender.value) - stepped) > 0.001 {
-                sender.value = Float(stepped)
-            }
-            if value != stepped {
-                value = stepped
-            }
+        if clock.sectionTotalBars > 0 {
+            let num = Double(max(1, clock.timeSignatureNumerator))
+            let den = Double(max(1, clock.timeSignatureDenominator))
+            let effectiveBpm = clock.bpm > 20 ? clock.bpm : 120.0
+            let beatDuration = (60.0 / effectiveBpm) * (4.0 / den)
+            let subBeat = beatDuration > 0
+                ? max(0.0, min(0.99, date.timeIntervalSince(clock.lastBeatDate) / beatDuration))
+                : 0.0
+            let barZeroBased = Double(max(0, clock.sectionBar - 1))
+            let beatZeroBased = Double(max(0, clock.beat - 1))
+            let totalBeats = Double(clock.sectionTotalBars) * num
+            let currentBeats = (barZeroBased * num) + beatZeroBased + subBeat
+            return CGFloat(max(0.0, min(1.0, currentBeats / max(1.0, totalBeats))))
         }
 
-        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
-            if let slider = recognizer.view as? UISlider {
-                slider.setValue(Float(defaultValue), animated: true)
-            }
-            value = defaultValue
-        }
+        return 0
     }
 }
 
@@ -1028,30 +1625,45 @@ private struct ResettableTextSizeSlider: UIViewRepresentable {
 
 private struct TransportBeatBadge: View {
     @ObservedObject var clock: JellyTransportClock
+    let showBarBeatPill: Bool
+    let showSectionBarPill: Bool
 
     var body: some View {
-        if clock.isPlaying {
-            HStack(spacing: 6) {
-                Text(String(format: "%03d.%d", clock.bar, clock.beat))
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.2))
-                    .clipShape(Capsule())
-
-                if clock.sectionTotalBars > 0 {
-                    let isLastBar = clock.sectionBar >= clock.sectionTotalBars
-                    Text("Bar \(clock.sectionBar)/\(clock.sectionTotalBars)")
-                        .font(.subheadline.monospacedDigit().weight(.bold))
+        if clock.isPlaying && (showBarBeatPill || (showSectionBarPill && clock.sectionTotalBars > 0)) {
+            HStack(spacing: 8) {
+                if showBarBeatPill {
+                    Text(String(format: "%03d.%d", clock.bar, clock.beat))
+                        .font(.subheadline.monospacedDigit().weight(.black))
+                        .foregroundStyle(JellyTheme.pbBlue)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(isLastBar ? .orange : .cyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background((isLastBar ? Color.orange : Color.cyan).opacity(isLastBar ? 0.28 : 0.18))
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(JellyTheme.pbBlue.opacity(0.15))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(JellyTheme.pbBlue.opacity(0.45), lineWidth: 1)
+                        )
+                }
+
+                if showSectionBarPill && clock.sectionTotalBars > 0 {
+                    let isLastBar = clock.sectionBar >= clock.sectionTotalBars
+                    let badgeColor = isLastBar ? JellyTheme.pbAmber : JellyTheme.pbBlue
+                    let textColor = isLastBar ? JellyTheme.pbAmberText : JellyTheme.pbBlue
+                    Text("BAR \(clock.sectionBar)/\(clock.sectionTotalBars)")
+                        .font(.subheadline.monospacedDigit().weight(.black))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(textColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(badgeColor.opacity(isLastBar ? 0.22 : 0.15))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(badgeColor.opacity(0.5), lineWidth: 1)
+                        )
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -1255,24 +1867,117 @@ private struct WrappingChordLineView: View {
 
 // MARK: - PDFKit Fallback View
 
+private final class InvertedPDFPage: PDFPage {
+    override func draw(with box: PDFDisplayBox, to context: CGContext) {
+        let bounds = self.bounds(for: box)
+        context.saveGState()
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        context.setFillColor(UIColor.white.cgColor)
+        context.fill(bounds)
+        super.draw(with: box, to: context)
+        context.setBlendMode(.difference)
+        context.setFillColor(UIColor.white.cgColor)
+        context.fill(bounds)
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+}
+
 private struct PDFChartRepresentable: UIViewRepresentable {
     let songId: UUID
+    let drawingKey: String
     let pdfData: Data
     let chart: SongChart
     let resolvedSections: [ResolvedChartSection]
     let activeSectionId: UUID?
     let manualScrollTarget: UUID?
+    let showAnnotations: Bool
+    let isEditingInk: Bool
+    let invertColors: Bool
     let onClearManualScroll: () -> Void
 
-    final class Coordinator {
+    final class Coordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate, PDFDocumentDelegate {
         var loadedSongId: UUID?
         var loadedPDFByteCount: Int = 0
+        var loadedInvertColors: Bool = false
         var lastScrolledArrangementSectionId: UUID?
         var lastManualScrollId: UUID?
+        var songId: UUID
+        var drawingKey: String
+        var showAnnotations: Bool
+        var isEditingInk: Bool
+        var invertColors: Bool
+        var pageCanvases: [Int: PKCanvasView] = [:]
+        var pageKeys: [ObjectIdentifier: String] = [:]
+        var isReloadingCanvas = false
+        let toolPicker = PKToolPicker()
+
+        init(songId: UUID, drawingKey: String, showAnnotations: Bool, isEditingInk: Bool, invertColors: Bool) {
+            self.songId = songId
+            self.drawingKey = drawingKey
+            self.showAnnotations = showAnnotations
+            self.isEditingInk = isEditingInk
+            self.invertColors = invertColors
+        }
+
+        func classForPage() -> AnyClass {
+            invertColors ? InvertedPDFPage.self : PDFPage.self
+        }
+
+        func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
+            let pageIndex = view.document?.index(for: page) ?? 0
+            let pageKey = "\(drawingKey)_page_\(pageIndex)"
+            let canvas = pageCanvases[pageIndex] ?? PKCanvasView()
+            canvas.backgroundColor = .clear
+            canvas.isOpaque = false
+            canvas.isScrollEnabled = false
+            canvas.drawingPolicy = .default
+            canvas.delegate = self
+            canvas.isHidden = !showAnnotations
+            canvas.isUserInteractionEnabled = showAnnotations && isEditingInk
+
+            isReloadingCanvas = true
+            let fallback: UUID? = pageIndex == 0 ? songId : nil
+            if let data = OfflineChartStore.shared.loadDrawingData(forDrawingKey: pageKey, legacyFallbackSongId: fallback),
+               let drawing = try? PKDrawing(data: data) {
+                canvas.drawing = drawing
+            } else {
+                canvas.drawing = PKDrawing()
+            }
+            isReloadingCanvas = false
+
+            pageCanvases[pageIndex] = canvas
+            pageKeys[ObjectIdentifier(canvas)] = pageKey
+            return canvas
+        }
+
+        func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
+            if let canvas = overlayView as? PKCanvasView {
+                pageKeys.removeValue(forKey: ObjectIdentifier(canvas))
+            }
+            if let pageIndex = pdfView.document?.index(for: page) {
+                pageCanvases.removeValue(forKey: pageIndex)
+            }
+        }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !isReloadingCanvas,
+                  let key = pageKeys[ObjectIdentifier(canvasView)] else { return }
+            let data = canvasView.drawing.dataRepresentation()
+            Task { @MainActor in
+                OfflineChartStore.shared.saveDrawingData(data, forDrawingKey: key)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(songId: songId, drawingKey: drawingKey, showAnnotations: showAnnotations, isEditingInk: isEditingInk, invertColors: invertColors)
+    }
+
+    private func makeDocument(coordinator: Coordinator) -> PDFDocument? {
+        guard let doc = PDFDocument(data: pdfData) else { return nil }
+        doc.delegate = coordinator
+        return doc
     }
 
     func makeUIView(context: Context) -> PDFView {
@@ -1280,20 +1985,85 @@ private struct PDFChartRepresentable: UIViewRepresentable {
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
-        view.document = PDFDocument(data: pdfData)
+        view.backgroundColor = invertColors ? .black : .clear
+        view.pageOverlayViewProvider = context.coordinator
+        view.isInMarkupMode = showAnnotations && isEditingInk
+        view.document = makeDocument(coordinator: context.coordinator)
         context.coordinator.loadedSongId = songId
         context.coordinator.loadedPDFByteCount = pdfData.count
+        context.coordinator.loadedInvertColors = invertColors
         return view
     }
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
         let coordinator = context.coordinator
-        if coordinator.loadedSongId != songId || coordinator.loadedPDFByteCount != pdfData.count || pdfView.document == nil {
-            pdfView.document = PDFDocument(data: pdfData)
+        coordinator.songId = songId
+        coordinator.showAnnotations = showAnnotations
+        coordinator.isEditingInk = isEditingInk
+        coordinator.invertColors = invertColors
+
+        let desiredBg: UIColor = invertColors ? .black : .clear
+        if pdfView.backgroundColor != desiredBg {
+            pdfView.backgroundColor = desiredBg
+        }
+
+        let drawingKeyChanged = coordinator.drawingKey != drawingKey
+        coordinator.drawingKey = drawingKey
+
+        let songOrDataChanged = coordinator.loadedSongId != songId || coordinator.loadedPDFByteCount != pdfData.count || pdfView.document == nil
+        let invertChanged = coordinator.loadedInvertColors != invertColors
+
+        if songOrDataChanged || invertChanged {
+            let preservedPageIndex = !songOrDataChanged
+                ? pdfView.currentPage.flatMap { pdfView.document?.index(for: $0) }
+                : nil
+            coordinator.pageCanvases.removeAll()
+            coordinator.pageKeys.removeAll()
+            let newDoc = makeDocument(coordinator: coordinator)
+            pdfView.document = newDoc
             coordinator.loadedSongId = songId
             coordinator.loadedPDFByteCount = pdfData.count
-            coordinator.lastScrolledArrangementSectionId = nil
-            coordinator.lastManualScrollId = nil
+            coordinator.loadedInvertColors = invertColors
+            if songOrDataChanged {
+                coordinator.lastScrolledArrangementSectionId = nil
+                coordinator.lastManualScrollId = nil
+            } else if let idx = preservedPageIndex, let page = newDoc?.page(at: idx) {
+                pdfView.go(to: page)
+            }
+        } else if drawingKeyChanged {
+            coordinator.isReloadingCanvas = true
+            for (pageIndex, canvas) in coordinator.pageCanvases {
+                let pageKey = "\(drawingKey)_page_\(pageIndex)"
+                coordinator.pageKeys[ObjectIdentifier(canvas)] = pageKey
+                let fallback: UUID? = pageIndex == 0 ? songId : nil
+                if let data = OfflineChartStore.shared.loadDrawingData(forDrawingKey: pageKey, legacyFallbackSongId: fallback),
+                   let drawing = try? PKDrawing(data: data) {
+                    canvas.drawing = drawing
+                } else {
+                    canvas.drawing = PKDrawing()
+                }
+            }
+            coordinator.isReloadingCanvas = false
+        }
+
+        let editingEnabled = showAnnotations && isEditingInk
+        if pdfView.isInMarkupMode != editingEnabled {
+            pdfView.isInMarkupMode = editingEnabled
+        }
+
+        let currentPageIndex = pdfView.currentPage.flatMap { pdfView.document?.index(for: $0) }
+        for (pageIndex, canvas) in coordinator.pageCanvases {
+            canvas.isHidden = !showAnnotations
+            canvas.isUserInteractionEnabled = editingEnabled
+            coordinator.toolPicker.setVisible(editingEnabled, forFirstResponder: canvas)
+            coordinator.toolPicker.addObserver(canvas)
+            if editingEnabled && pageIndex == (currentPageIndex ?? pageIndex) {
+                if !canvas.isFirstResponder {
+                    canvas.becomeFirstResponder()
+                }
+            } else if !editingEnabled && canvas.isFirstResponder {
+                canvas.resignFirstResponder()
+            }
         }
 
         if let manual = manualScrollTarget, manual != coordinator.lastManualScrollId {
@@ -1352,7 +2122,8 @@ private struct PencilAnnotationOverlay: UIViewRepresentable {
         let canvas = PKCanvasView()
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
-        canvas.drawingPolicy = .anyInput
+        canvas.isScrollEnabled = false
+        canvas.drawingPolicy = .default
         canvas.delegate = context.coordinator
         if let data = OfflineChartStore.shared.loadDrawingData(forDrawingKey: drawingKey, legacyFallbackSongId: legacyFallbackSongId),
            let drawing = try? PKDrawing(data: data) {

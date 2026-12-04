@@ -1,10 +1,12 @@
 import SwiftUI
 import WebKit
+import PencilKit
 import JellyChartKit
 
 struct MusicXmlStageContainer: View {
     @ObservedObject var clock: JellyTransportClock
     let chartKey: String
+    let legacyFallbackSongId: UUID
     let musicXmlData: Data
     let chart: SongChart
     let resolvedSections: [ResolvedChartSection]
@@ -13,11 +15,14 @@ struct MusicXmlStageContainer: View {
     let zoomScale: Double
     let activeSectionId: UUID?
     let manualScrollTarget: UUID?
+    let showAnnotations: Bool
+    let isEditingInk: Bool
     let onClearManualScroll: () -> Void
 
     var body: some View {
         MusicXmlChartView(
             chartKey: chartKey,
+            legacyFallbackSongId: legacyFallbackSongId,
             musicXmlData: musicXmlData,
             chart: chart,
             resolvedSections: resolvedSections,
@@ -28,6 +33,8 @@ struct MusicXmlStageContainer: View {
             isPlaying: clock.isPlaying,
             sectionBar: clock.sectionBar,
             manualScrollTarget: manualScrollTarget,
+            showAnnotations: showAnnotations,
+            isEditingInk: isEditingInk,
             onClearManualScroll: onClearManualScroll
         )
     }
@@ -35,6 +42,7 @@ struct MusicXmlStageContainer: View {
 
 struct MusicXmlChartView: UIViewRepresentable {
     let chartKey: String
+    let legacyFallbackSongId: UUID
     let musicXmlData: Data
     let chart: SongChart
     let resolvedSections: [ResolvedChartSection]
@@ -45,10 +53,12 @@ struct MusicXmlChartView: UIViewRepresentable {
     let isPlaying: Bool
     let sectionBar: Int
     let manualScrollTarget: UUID?
+    let showAnnotations: Bool
+    let isEditingInk: Bool
     let onClearManualScroll: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(drawingKey: chartKey)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -58,6 +68,34 @@ struct MusicXmlChartView: UIViewRepresentable {
         webView.backgroundColor = darkTheme ? .black : UIColor(white: 0.97, alpha: 1.0)
         webView.scrollView.backgroundColor = webView.backgroundColor
         webView.navigationDelegate = context.coordinator
+
+        let canvas = PKCanvasView(frame: webView.scrollView.bounds)
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.isScrollEnabled = false
+        canvas.drawingPolicy = .default
+        canvas.delegate = context.coordinator
+        canvas.isHidden = !showAnnotations
+        canvas.isUserInteractionEnabled = showAnnotations && isEditingInk
+
+        context.coordinator.isReloadingCanvas = true
+        if let data = OfflineChartStore.shared.loadDrawingData(forDrawingKey: chartKey, legacyFallbackSongId: legacyFallbackSongId),
+           let drawing = try? PKDrawing(data: data) {
+            canvas.drawing = drawing
+        }
+        context.coordinator.isReloadingCanvas = false
+
+        webView.scrollView.addSubview(canvas)
+        context.coordinator.canvasView = canvas
+        context.coordinator.contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.initial, .new]) { [weak webView, weak coord = context.coordinator] scrollView, _ in
+            guard let webView, let canvas = coord?.canvasView else { return }
+            let targetWidth = max(webView.scrollView.bounds.width, scrollView.contentSize.width)
+            let targetHeight = max(webView.scrollView.bounds.height, scrollView.contentSize.height)
+            let targetFrame = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+            if canvas.frame != targetFrame {
+                canvas.frame = targetFrame
+            }
+        }
 
         let baseURL = Bundle.main.resourceURL ?? Bundle.main.bundleURL
         webView.loadHTMLString(Self.htmlTemplate, baseURL: baseURL)
@@ -70,6 +108,32 @@ struct MusicXmlChartView: UIViewRepresentable {
         webView.scrollView.backgroundColor = bgColor
 
         let coord = context.coordinator
+        if let canvas = coord.canvasView {
+            if coord.drawingKey != chartKey {
+                coord.drawingKey = chartKey
+                coord.isReloadingCanvas = true
+                if let data = OfflineChartStore.shared.loadDrawingData(forDrawingKey: chartKey, legacyFallbackSongId: legacyFallbackSongId),
+                   let drawing = try? PKDrawing(data: data) {
+                    canvas.drawing = drawing
+                } else {
+                    canvas.drawing = PKDrawing()
+                }
+                coord.isReloadingCanvas = false
+            }
+            let editingEnabled = showAnnotations && isEditingInk
+            canvas.isHidden = !showAnnotations
+            canvas.isUserInteractionEnabled = editingEnabled
+            webView.scrollView.isScrollEnabled = !(editingEnabled && !UIPencilInteraction.prefersPencilOnlyDrawing)
+            coord.toolPicker.setVisible(editingEnabled, forFirstResponder: canvas)
+            coord.toolPicker.addObserver(canvas)
+            if editingEnabled {
+                if !canvas.isFirstResponder {
+                    canvas.becomeFirstResponder()
+                }
+            } else if canvas.isFirstResponder {
+                canvas.resignFirstResponder()
+            }
+        }
         let hiddenIdsJson = Self.encodeJSON(chart.hiddenPartIds)
         let cutMeasuresJson = Self.encodeJSON(chart.cutMeasures)
 
@@ -172,7 +236,7 @@ struct MusicXmlChartView: UIViewRepresentable {
         return str
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, PKCanvasViewDelegate {
         var isPageReady = false
         var pendingScripts: [String] = []
         var loadedChartKey: String? = nil
@@ -182,6 +246,28 @@ struct MusicXmlChartView: UIViewRepresentable {
         var lastZoomScale: Double = 1.0
         var lastHighlightSignature: String = ""
         var lastScrolledSectionId: UUID? = nil
+        var drawingKey: String
+        var canvasView: PKCanvasView?
+        var contentSizeObservation: NSKeyValueObservation?
+        var isReloadingCanvas = false
+        let toolPicker = PKToolPicker()
+
+        init(drawingKey: String) {
+            self.drawingKey = drawingKey
+        }
+
+        deinit {
+            contentSizeObservation?.invalidate()
+        }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !isReloadingCanvas else { return }
+            let data = canvasView.drawing.dataRepresentation()
+            let key = drawingKey
+            Task { @MainActor in
+                OfflineChartStore.shared.saveDrawingData(data, forDrawingKey: key)
+            }
+        }
 
         func enqueueOrRun(_ script: String, on webView: WKWebView) {
             if isPageReady {

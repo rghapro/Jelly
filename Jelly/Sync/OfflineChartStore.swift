@@ -1,6 +1,36 @@
 import Foundation
 import JellyChartKit
 
+/// Visual stage appearance preset.
+public enum StageTheme: String, Codable, Sendable, CaseIterable, Hashable {
+    case studio
+    case oledBlack
+    case light
+
+    public var isDark: Bool { self != .light }
+
+    public var displayName: String {
+        switch self {
+        case .studio: return "Dark"
+        case .oledBlack: return "Black"
+        case .light: return "Light"
+        }
+    }
+}
+
+/// Color style for the live section progress fill inside section card bodies.
+public enum SectionProgressColorStyle: String, Codable, Sendable, CaseIterable, Hashable {
+    case neutral
+    case sectionColor
+
+    public var displayName: String {
+        switch self {
+        case .neutral: return "Neutral"
+        case .sectionColor: return "Section Color"
+        }
+    }
+}
+
 /// Per-musician stage display preferences persisted locally on the tablet.
 public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var capo: Int = 0
@@ -10,6 +40,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var fontSize: Double = 18.0
     public var twoColumnLayout: Bool = false
     public var darkStageTheme: Bool = true
+    public var stageTheme: StageTheme = .studio
     public var showAnnotations: Bool = true
     public var skipSongsWithoutCharts: Bool = true
     public var locallySkippedSongIds: Set<UUID> = []
@@ -19,6 +50,13 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var preferredPartName: String? = nil
     public var columnOverridesBySongId: [UUID: [UUID: Int]] = [:]
     public var notationModeOverridesBySongId: [UUID: ChordNotationMode] = [:]
+    public var capoBySongId: [UUID: Int] = [:]
+    public var invertedPdfSongIds: Set<UUID> = []
+    public var showSectionProgressFill: Bool = true
+    public var sectionProgressFillIntensity: Double = 8.0
+    public var sectionProgressColorStyle: SectionProgressColorStyle = .neutral
+    public var showBarBeatPill: Bool = true
+    public var showSectionBarPill: Bool = true
 
     private enum CodingKeys: String, CodingKey {
         case capo
@@ -28,6 +66,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case fontSize
         case twoColumnLayout
         case darkStageTheme
+        case stageTheme
         case showAnnotations
         case skipSongsWithoutCharts
         case locallySkippedSongIds
@@ -37,6 +76,13 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case preferredPartName
         case columnOverridesBySongId
         case notationModeOverridesBySongId
+        case capoBySongId
+        case invertedPdfSongIds
+        case showSectionProgressFill
+        case sectionProgressFillIntensity
+        case sectionProgressColorStyle
+        case showBarBeatPill
+        case showSectionBarPill
     }
 
     public init() {}
@@ -49,7 +95,10 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         self.accidentalPreference = try c.decodeIfPresent(AccidentalPreference.self, forKey: .accidentalPreference) ?? .auto
         self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18.0
         self.twoColumnLayout = try c.decodeIfPresent(Bool.self, forKey: .twoColumnLayout) ?? false
-        self.darkStageTheme = try c.decodeIfPresent(Bool.self, forKey: .darkStageTheme) ?? true
+        let legacyDark = try c.decodeIfPresent(Bool.self, forKey: .darkStageTheme) ?? true
+        let decodedTheme = try c.decodeIfPresent(StageTheme.self, forKey: .stageTheme) ?? (legacyDark ? .studio : .light)
+        self.stageTheme = decodedTheme
+        self.darkStageTheme = decodedTheme.isDark
         self.showAnnotations = try c.decodeIfPresent(Bool.self, forKey: .showAnnotations) ?? true
         self.skipSongsWithoutCharts = try c.decodeIfPresent(Bool.self, forKey: .skipSongsWithoutCharts) ?? true
         self.locallySkippedSongIds = try c.decodeIfPresent(Set<UUID>.self, forKey: .locallySkippedSongIds) ?? []
@@ -66,6 +115,40 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         }
         self.columnOverridesBySongId = try c.decodeIfPresent([UUID: [UUID: Int]].self, forKey: .columnOverridesBySongId) ?? [:]
         self.notationModeOverridesBySongId = try c.decodeIfPresent([UUID: ChordNotationMode].self, forKey: .notationModeOverridesBySongId) ?? [:]
+        self.capoBySongId = try c.decodeIfPresent([UUID: Int].self, forKey: .capoBySongId) ?? [:]
+        self.invertedPdfSongIds = try c.decodeIfPresent(Set<UUID>.self, forKey: .invertedPdfSongIds) ?? []
+        self.showSectionProgressFill = try c.decodeIfPresent(Bool.self, forKey: .showSectionProgressFill) ?? true
+        self.sectionProgressFillIntensity = max(2.0, min(25.0, try c.decodeIfPresent(Double.self, forKey: .sectionProgressFillIntensity) ?? 8.0))
+        self.sectionProgressColorStyle = try c.decodeIfPresent(SectionProgressColorStyle.self, forKey: .sectionProgressColorStyle) ?? .neutral
+        self.showBarBeatPill = try c.decodeIfPresent(Bool.self, forKey: .showBarBeatPill) ?? true
+        self.showSectionBarPill = try c.decodeIfPresent(Bool.self, forKey: .showSectionBarPill) ?? true
+    }
+
+    public func isPdfInverted(for songId: UUID?) -> Bool {
+        guard let songId else { return false }
+        return invertedPdfSongIds.contains(songId)
+    }
+
+    public mutating func setPdfInverted(_ inverted: Bool, for songId: UUID) {
+        if inverted {
+            invertedPdfSongIds.insert(songId)
+        } else {
+            invertedPdfSongIds.remove(songId)
+        }
+    }
+
+    public func effectiveCapo(for songId: UUID?) -> Int {
+        guard let songId else { return 0 }
+        return max(0, min(7, capoBySongId[songId] ?? 0))
+    }
+
+    public mutating func setCapo(_ fret: Int, for songId: UUID) {
+        let clamped = max(0, min(7, fret))
+        if clamped == 0 {
+            capoBySongId.removeValue(forKey: songId)
+        } else {
+            capoBySongId[songId] = clamped
+        }
     }
 
     public func effectiveNotationMode(for songId: UUID?) -> ChordNotationMode {
