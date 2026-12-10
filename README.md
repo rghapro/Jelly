@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Jelly/Assets.xcassets/AppIcon.appiconset/AppIcon.png" alt="Jelly App Icon" width="128" height="128" />
+  <img src="docs/icon-rounded.png" alt="Jelly App Icon" width="128" height="128" />
 </p>
 
 <h1 align="center">Jelly</h1>
