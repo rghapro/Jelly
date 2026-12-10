@@ -31,6 +31,19 @@ public enum SectionProgressColorStyle: String, Codable, Sendable, CaseIterable, 
     }
 }
 
+/// Page navigation direction for PDF charts.
+public enum PdfScrollDirection: String, Codable, Sendable, CaseIterable, Hashable {
+    case vertical
+    case horizontal
+
+    public var displayName: String {
+        switch self {
+        case .vertical: return "Up / Down"
+        case .horizontal: return "Left / Right"
+        }
+    }
+}
+
 /// Per-musician stage display preferences persisted locally on the tablet.
 public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var capo: Int = 0
@@ -39,6 +52,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var accidentalPreference: AccidentalPreference = .auto
     public var fontSize: Double = 18.0
     public var twoColumnLayout: Bool = false
+    public var splitLongSectionsInSingleColumn: Bool = true
     public var darkStageTheme: Bool = true
     public var stageTheme: StageTheme = .studio
     public var showAnnotations: Bool = true
@@ -57,6 +71,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
     public var sectionProgressColorStyle: SectionProgressColorStyle = .neutral
     public var showBarBeatPill: Bool = true
     public var showSectionBarPill: Bool = true
+    public var pdfScrollDirection: PdfScrollDirection = .vertical
 
     private enum CodingKeys: String, CodingKey {
         case capo
@@ -65,6 +80,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case accidentalPreference
         case fontSize
         case twoColumnLayout
+        case splitLongSectionsInSingleColumn
         case darkStageTheme
         case stageTheme
         case showAnnotations
@@ -83,6 +99,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         case sectionProgressColorStyle
         case showBarBeatPill
         case showSectionBarPill
+        case pdfScrollDirection
     }
 
     public init() {}
@@ -95,6 +112,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         self.accidentalPreference = try c.decodeIfPresent(AccidentalPreference.self, forKey: .accidentalPreference) ?? .auto
         self.fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18.0
         self.twoColumnLayout = try c.decodeIfPresent(Bool.self, forKey: .twoColumnLayout) ?? false
+        self.splitLongSectionsInSingleColumn = try c.decodeIfPresent(Bool.self, forKey: .splitLongSectionsInSingleColumn) ?? true
         let legacyDark = try c.decodeIfPresent(Bool.self, forKey: .darkStageTheme) ?? true
         let decodedTheme = try c.decodeIfPresent(StageTheme.self, forKey: .stageTheme) ?? (legacyDark ? .studio : .light)
         self.stageTheme = decodedTheme
@@ -122,6 +140,7 @@ public struct MusicianViewSettings: Codable, Equatable, Sendable {
         self.sectionProgressColorStyle = try c.decodeIfPresent(SectionProgressColorStyle.self, forKey: .sectionProgressColorStyle) ?? .neutral
         self.showBarBeatPill = try c.decodeIfPresent(Bool.self, forKey: .showBarBeatPill) ?? true
         self.showSectionBarPill = try c.decodeIfPresent(Bool.self, forKey: .showSectionBarPill) ?? true
+        self.pdfScrollDirection = try c.decodeIfPresent(PdfScrollDirection.self, forKey: .pdfScrollDirection) ?? .vertical
     }
 
     public func isPdfInverted(for songId: UUID?) -> Bool {

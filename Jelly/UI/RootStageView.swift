@@ -11,20 +11,42 @@ struct RootStageView: View {
     @State private var importError: String? = nil
 
     var body: some View {
-        NavigationSplitView {
-            SetlistSidebarView(
-                syncClient: syncClient,
-                libraryStore: syncClient.libraryStore,
-                cloudSync: syncClient.cloudSync,
-                onOpenConnect: { isHostSheetPresented = true },
-                onImportOffline: { isFileImporterPresented = true },
-                onLinkCloudFolder: { isCloudFolderPickerPresented = true }
-            )
-        } detail: {
-            ChartStageView(
-                syncClient: syncClient,
-                onOpenConnect: { isHostSheetPresented = true }
-            )
+        VStack(spacing: 0) {
+            NavigationSplitView {
+                SetlistSidebarView(
+                    syncClient: syncClient,
+                    libraryStore: syncClient.libraryStore,
+                    cloudSync: syncClient.cloudSync,
+                    onOpenConnect: { isHostSheetPresented = true },
+                    onImportOffline: { isFileImporterPresented = true },
+                    onLinkCloudFolder: { isCloudFolderPickerPresented = true }
+                )
+            } detail: {
+                ChartStageView(
+                    syncClient: syncClient,
+                    onOpenConnect: { isHostSheetPresented = true }
+                )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if syncClient.isPracticeModeActive {
+                if syncClient.isPracticeMixerOpen {
+                    PracticeMixerDrawerView(
+                        engine: syncClient.practiceEngine,
+                        onHide: {
+                            withAnimation(.easeInOut(duration: 0.20)) {
+                                syncClient.isPracticeMixerOpen = false
+                            }
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                PracticeTransportBarView(
+                    syncClient: syncClient,
+                    engine: syncClient.practiceEngine
+                )
+            }
         }
         .tint(JellyTheme.pbBlue)
         .preferredColorScheme(syncClient.settings.stageTheme.isDark ? .dark : .light)
@@ -33,7 +55,16 @@ struct RootStageView: View {
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.json, .plainText, .text, .pdf, .xml, .data],
+            allowedContentTypes: [
+                UTType(filenameExtension: "jellypractice") ?? .zip,
+                .zip,
+                .json,
+                .plainText,
+                .text,
+                .pdf,
+                .xml,
+                .data
+            ],
             allowsMultipleSelection: true
         ) { result in
             switch result {

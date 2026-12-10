@@ -49,6 +49,20 @@ struct ChartStageView: View {
         MusicalKey(parsing: chart?.baseKey ?? song?.originalKey ?? "C") ?? effectiveLiveKey
     }
 
+    private func navigateAdjacentSong(delta: Int) {
+        let entries = visibleSongEntries
+        guard let currentPos = entries.firstIndex(where: { $0.index == (pagedSongIndex ?? syncClient.viewedSongIndex) }) else {
+            return
+        }
+        let nextPos = currentPos + delta
+        guard entries.indices.contains(nextPos) else { return }
+        let targetSongIndex = entries[nextPos].index
+        withAnimation(.easeInOut(duration: 0.25)) {
+            pagedSongIndex = targetSongIndex
+        }
+        syncClient.selectSong(at: targetSongIndex)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             stageHeaderBar
@@ -87,7 +101,7 @@ struct ChartStageView: View {
                 }
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $pagedSongIndex)
-                .scrollDisabled(isEditingInk)
+                .scrollDisabled(isEditingInk || (syncClient.settings.pdfScrollDirection == .horizontal && syncClient.currentViewedChart?.sourceFormat == .pdf))
                 .onAppear {
                     pagedSongIndex = syncClient.viewedSongIndex
                 }
@@ -167,6 +181,7 @@ struct ChartStageView: View {
     private func songStagePage(index: Int, pageSong: ChartSetlistSongSummary) -> some View {
         let isViewedPage = (index == syncClient.viewedSongIndex)
         let isLiveFollowedPage = (syncClient.isFollowingLive && index == syncClient.liveSongIndex && syncClient.stageSource == .live)
+            || (isViewedPage && syncClient.isPracticeModeActive)
         let pageChart = syncClient.chart(for: pageSong)
         let rawLiveKey = (isViewedPage && !syncClient.liveKey.isEmpty)
             ? syncClient.liveKey
@@ -219,7 +234,9 @@ struct ChartStageView: View {
                             showAnnotations: syncClient.settings.showAnnotations,
                             isEditingInk: isEditingInk && isViewedPage,
                             invertColors: syncClient.settings.isPdfInverted(for: pageSong.songId),
-                            onClearManualScroll: { scrollProxyTarget = nil }
+                            scrollDirection: syncClient.settings.pdfScrollDirection,
+                            onClearManualScroll: { scrollProxyTarget = nil },
+                            onNavigateSong: { delta in navigateAdjacentSong(delta: delta) }
                         )
                     } else if pageChart.sourceFormat == .musicXml, let xmlData = syncClient.musicXmlData(for: pageSong) {
                         let pageCapo = syncClient.settings.effectiveCapo(for: pageSong.songId)
@@ -381,27 +398,6 @@ struct ChartStageView: View {
                             )
                     }
                     .help("Toggle Chords / Nashville Numbers for this song")
-                } else if let song, syncClient.currentViewedChart?.sourceFormat == .pdf {
-                    let isInverted = syncClient.settings.isPdfInverted(for: song.songId)
-                    Button {
-                        syncClient.settings.setPdfInverted(!isInverted, for: song.songId)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "circle.lefthalf.filled")
-                            Text("INVERT")
-                        }
-                        .font(.subheadline.weight(.black))
-                        .foregroundStyle(isInverted ? JellyTheme.pbBlue : .primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(isInverted ? JellyTheme.pbBlue.opacity(0.18) : JellyTheme.controlFill(theme: theme))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(isInverted ? JellyTheme.pbBlue.opacity(0.6) : JellyTheme.controlBorder(theme: theme), lineWidth: 1)
-                        )
-                    }
-                    .help("Invert PDF colors for this song")
                 }
 
                 if song != nil {
@@ -444,24 +440,34 @@ struct ChartStageView: View {
 
             // Row 2: Hardware Readout Strip (fixed 34pt height)
             HStack(spacing: 10) {
+                let defaultKey = song.flatMap { s -> String? in
+                    let raw = s.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return raw.isEmpty ? nil : (MusicalKey(parsing: raw)?.displayName ?? raw)
+                } ?? ""
+                let liveKeyNormalized: String = {
+                    let raw = syncClient.liveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return raw.isEmpty ? "" : (MusicalKey(parsing: raw)?.displayName ?? raw)
+                }()
+                let isKeyChanged = !defaultKey.isEmpty && !liveKeyNormalized.isEmpty && liveKeyNormalized != defaultKey
                 HStack(spacing: 5) {
                     Text("KEY")
                         .font(.caption.weight(.black))
-                        .foregroundStyle(JellyTheme.mutedText(theme: theme))
+                        .foregroundStyle(isKeyChanged ? (dark ? JellyTheme.pbAmberText : JellyTheme.pbGoldChordLight) : JellyTheme.mutedText(theme: theme))
                     Text(formattedKeyReadout)
                         .font(.subheadline.weight(.black))
-                        .foregroundStyle(JellyTheme.pbBlue)
+                        .foregroundStyle(isKeyChanged ? (dark ? JellyTheme.pbAmberText : JellyTheme.pbGoldChordLight) : JellyTheme.pbBlue)
                 }
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(JellyTheme.readoutFill(theme: theme))
+                .background(isKeyChanged ? JellyTheme.pbAmber.opacity(0.22) : JellyTheme.readoutFill(theme: theme))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                        .stroke(isKeyChanged ? JellyTheme.pbAmber.opacity(0.65) : JellyTheme.controlBorder(theme: theme), lineWidth: isKeyChanged ? 1.5 : 1)
                 )
+                .animation(.easeInOut(duration: 0.15), value: isKeyChanged)
 
                 if syncClient.liveBPM > 0 {
                     let defaultTS = song.map { "\(max(1, $0.timeSignatureNumerator))/\(max(1, $0.timeSignatureDenominator))" } ?? ""
@@ -504,6 +510,31 @@ struct ChartStageView: View {
                         )
                 }
                 Spacer(minLength: 0)
+
+                if let song, syncClient.currentViewedChart?.sourceFormat == .pdf {
+                    let isInverted = syncClient.settings.isPdfInverted(for: song.songId)
+                    Button {
+                        syncClient.settings.setPdfInverted(!isInverted, for: song.songId)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "circle.lefthalf.filled")
+                            Text("INVERT")
+                        }
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(isInverted ? JellyTheme.pbBlue : .primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(isInverted ? JellyTheme.pbBlue.opacity(0.18) : JellyTheme.controlFill(theme: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isInverted ? JellyTheme.pbBlue.opacity(0.6) : JellyTheme.controlBorder(theme: theme), lineWidth: 1)
+                        )
+                    }
+                    .help("Invert PDF colors for this song")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 34)
@@ -542,6 +573,9 @@ struct ChartStageView: View {
 
                     Button {
                         scrollProxyTarget = item.arrangementSection.id
+                        if syncClient.isPracticeModeActive {
+                            syncClient.practiceEngine.jumpToSection(item.arrangementSection)
+                        }
                     } label: {
                         Text(item.arrangementSection.abbreviation)
                             .font(.caption.weight(.black))
@@ -643,45 +677,56 @@ struct ChartStageView: View {
         isLiveActive: Bool = true,
         isViewedPage: Bool = true
     ) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                Group {
-                    if syncClient.settings.twoColumnLayout {
-                        let (leftColumn, rightColumn) = splitIntoTwoColumns(groupedSections, songId: songId)
-                        HStack(alignment: .top, spacing: 16) {
-                            columnStack(
-                                groups: leftColumn,
-                                columnIndex: 0,
-                                songId: songId,
-                                allGroups: groupedSections,
-                                baseKey: baseKey,
-                                targetKey: targetKey,
-                                capo: capo,
-                                notationMode: notationMode,
-                                isLiveActive: isLiveActive
-                            )
-                            columnStack(
-                                groups: rightColumn,
-                                columnIndex: 1,
-                                songId: songId,
-                                allGroups: groupedSections,
-                                baseKey: baseKey,
-                                targetKey: targetKey,
-                                capo: capo,
-                                notationMode: notationMode,
-                                isLiveActive: isLiveActive
-                            )
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 18) {
-                            ForEach(groupedSections) { group in
-                                sectionCard(group, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode, isLiveActive: isLiveActive)
+        GeometryReader { geo in
+            let singleColCardWidth = max(0, geo.size.width - 40)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Group {
+                        if syncClient.settings.twoColumnLayout {
+                            let (leftColumn, rightColumn) = splitIntoTwoColumns(groupedSections, songId: songId)
+                            HStack(alignment: .top, spacing: 16) {
+                                columnStack(
+                                    groups: leftColumn,
+                                    columnIndex: 0,
+                                    songId: songId,
+                                    allGroups: groupedSections,
+                                    baseKey: baseKey,
+                                    targetKey: targetKey,
+                                    capo: capo,
+                                    notationMode: notationMode,
+                                    isLiveActive: isLiveActive
+                                )
+                                columnStack(
+                                    groups: rightColumn,
+                                    columnIndex: 1,
+                                    songId: songId,
+                                    allGroups: groupedSections,
+                                    baseKey: baseKey,
+                                    targetKey: targetKey,
+                                    capo: capo,
+                                    notationMode: notationMode,
+                                    isLiveActive: isLiveActive
+                                )
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 18) {
+                                ForEach(groupedSections) { group in
+                                    sectionCard(
+                                        group,
+                                        baseKey: baseKey,
+                                        targetKey: targetKey,
+                                        capo: capo,
+                                        notationMode: notationMode,
+                                        isLiveActive: isLiveActive,
+                                        singleColumnCardWidth: syncClient.settings.splitLongSectionsInSingleColumn ? singleColCardWidth : nil
+                                    )
                                     .id(group.id)
+                                }
                             }
                         }
                     }
-                }
                 .padding(.horizontal, 20)
+                .padding(.bottom, syncClient.isPracticeMixerOpen ? 220 : 40)
                 .overlay {
                     if showAnnotations {
                         PencilAnnotationOverlay(
@@ -696,20 +741,27 @@ struct ChartStageView: View {
             .scrollDisabled(isEditingInk && !UIPencilInteraction.prefersPencilOnlyDrawing)
             .contentMargins(.vertical, 18, for: .scrollContent)
             .onAppear {
-                if isLiveActive, syncClient.isFollowingLive, let activeId = syncClient.activeSectionId {
+                if isLiveActive, (syncClient.isFollowingLive || syncClient.isPracticeModeActive), let activeId = syncClient.activeSectionId {
                     DispatchQueue.main.async {
                         scrollToSection(activeId, groupedSections: groupedSections, proxy: proxy, animated: false)
                     }
                 }
             }
             .onChange(of: syncClient.activeSectionId) { _, newId in
-                guard isLiveActive, syncClient.isFollowingLive, let newId else { return }
+                guard isLiveActive, (syncClient.isFollowingLive || syncClient.isPracticeModeActive), let newId else { return }
                 scrollToSection(newId, groupedSections: groupedSections, proxy: proxy, animated: true)
+            }
+            .onChange(of: syncClient.isPracticeMixerOpen) { _, isOpen in
+                guard isOpen, isLiveActive, syncClient.isPracticeModeActive, let activeId = syncClient.activeSectionId else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    scrollToSection(activeId, groupedSections: groupedSections, proxy: proxy, animated: true)
+                }
             }
             .onChange(of: scrollProxyTarget) { _, target in
                 guard isViewedPage, let target else { return }
                 scrollToSection(target, groupedSections: groupedSections, proxy: proxy, animated: true)
                 scrollProxyTarget = nil
+            }
             }
         }
     }
@@ -787,7 +839,8 @@ struct ChartStageView: View {
         targetKey: MusicalKey? = nil,
         capo: Int,
         notationMode: ChordNotationMode,
-        isLiveActive: Bool = true
+        isLiveActive: Bool = true,
+        singleColumnCardWidth: CGFloat? = nil
     ) -> some View {
         let theme = syncClient.settings.stageTheme
         let isActive = isLiveActive && group.contains(arrangementSectionId: syncClient.activeSectionId)
@@ -853,15 +906,41 @@ struct ChartStageView: View {
                     .frame(height: 1)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            Group {
                 if let chartSection = group.chartSection {
-                    ForEach(chartSection.lines) { line in
-                        chartLineView(line, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode)
+                    if let (leftLines, rightLines) = splitLinesForWideCard(
+                        chartSection.lines,
+                        cardWidth: singleColumnCardWidth,
+                        fontSize: syncClient.settings.fontSize
+                    ) {
+                        HStack(alignment: .top, spacing: 24) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(leftLines) { line in
+                                    chartLineView(line, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(rightLines) { line in
+                                    chartLineView(line, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(chartSection.lines) { line in
+                                chartLineView(line, baseKey: baseKey, targetKey: targetKey, capo: capo, notationMode: notationMode)
+                            }
+                        }
                     }
                 } else {
-                    Text("—")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("—")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(14)
@@ -893,6 +972,39 @@ struct ChartStageView: View {
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard syncClient.isPracticeModeActive && !isEditingInk else { return }
+            scrollProxyTarget = group.primaryArrangementSection.id
+            syncClient.practiceEngine.jumpToSection(group.primaryArrangementSection)
+        }
+    }
+
+    private func splitLinesForWideCard(
+        _ lines: [ChartLine],
+        cardWidth: CGFloat?,
+        fontSize: CGFloat
+    ) -> ([ChartLine], [ChartLine])? {
+        guard let cardWidth, cardWidth >= 540 else { return nil }
+        let nonEmptyCount = lines.filter { $0.kind != .empty }.count
+        guard nonEmptyCount >= 5 else { return nil }
+
+        let halfColWidth = Double(cardWidth - 28.0 - 24.0) / 2.0
+        for line in lines {
+            let lyricLen = line.plainLyrics.count
+            let chordLen = line.segments.compactMap(\.chord).joined(separator: "  ").count
+            let estimatedWidth = Double(max(lyricLen, chordLen)) * Double(fontSize) * 0.58 + 16.0
+            if estimatedWidth > halfColWidth {
+                return nil
+            }
+        }
+
+        var splitIndex = (lines.count + 1) / 2
+        while splitIndex < lines.count && lines[splitIndex].kind == .empty {
+            splitIndex += 1
+        }
+        guard splitIndex > 0, splitIndex < lines.count else { return nil }
+        return (Array(lines[..<splitIndex]), Array(lines[splitIndex...]))
     }
 
     @ViewBuilder
@@ -954,6 +1066,7 @@ struct ChartStageView: View {
     private var quickSettingsPopover: some View {
         let theme = syncClient.settings.stageTheme
         let rowBg = JellyTheme.modalCardBackground(theme: theme)
+        let hasPdfInvertRow = song?.songId != nil && syncClient.currentViewedChart?.sourceFormat == .pdf
         return Form {
             Section("Quick Settings") {
                 if let songId = song?.songId {
@@ -1001,6 +1114,8 @@ struct ChartStageView: View {
                 }
 
                 Toggle("2-Column Layout", isOn: $syncClient.settings.twoColumnLayout)
+                Toggle("2-Column Long Sections", isOn: $syncClient.settings.splitLongSectionsInSingleColumn)
+                    .disabled(syncClient.settings.twoColumnLayout)
                 Toggle("Show Pencil Notes", isOn: $syncClient.settings.showAnnotations)
                 if let songId = song?.songId, syncClient.currentViewedChart?.sourceFormat == .pdf {
                     Toggle("Invert PDF Colors", isOn: Binding(
@@ -1032,7 +1147,7 @@ struct ChartStageView: View {
         .scrollDisabled(true)
         .contentMargins(.top, 12, for: .scrollContent)
         .background(JellyTheme.modalBackground(theme: theme))
-        .frame(width: 320, height: 475)
+        .frame(width: 320, height: hasPdfInvertRow ? 595 : 535)
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .tint(JellyTheme.pbBlue)
     }
@@ -1225,6 +1340,9 @@ struct ChartStageView: View {
 
                 Toggle("2-Column Layout", isOn: $syncClient.settings.twoColumnLayout)
                     .font(.subheadline.weight(.semibold))
+                Toggle("2-Column Long Sections", isOn: $syncClient.settings.splitLongSectionsInSingleColumn)
+                    .font(.subheadline.weight(.semibold))
+                    .disabled(syncClient.settings.twoColumnLayout)
                 if syncClient.settings.twoColumnLayout,
                    let songId = song?.songId,
                    syncClient.settings.columnOverridesBySongId[songId] != nil {
@@ -1260,6 +1378,18 @@ struct ChartStageView: View {
                     ))
                     .font(.subheadline.weight(.semibold))
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("PDF Scrolling")
+                        .font(.subheadline.weight(.semibold))
+                    Picker("PDF Scrolling", selection: $syncClient.settings.pdfScrollDirection) {
+                        ForEach(PdfScrollDirection.allCases, id: \.self) { dir in
+                            Text(dir.displayName).tag(dir)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Text("Apple Pencil drawing follows iPadOS Settings → Apple Pencil (“Only Draw with Apple Pencil”).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1883,6 +2013,36 @@ private final class InvertedPDFPage: PDFPage {
     }
 }
 
+private final class InvertedPDFDocument: PDFDocument {
+    override var pageClass: AnyClass {
+        InvertedPDFPage.self
+    }
+}
+
+@MainActor
+private enum PDFDocumentCache {
+    private static var entries: [String: PDFDocument] = [:]
+    private static var order: [String] = []
+    private static let maxEntries = 12
+
+    static func document(songId: UUID, pdfData: Data, invertColors: Bool) -> PDFDocument? {
+        let key = "\(songId.uuidString)_\(pdfData.count)_\(invertColors)"
+        if let cached = entries[key] {
+            return cached
+        }
+        let doc = invertColors ? InvertedPDFDocument(data: pdfData) : PDFDocument(data: pdfData)
+        guard let doc else { return nil }
+        entries[key] = doc
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        return doc
+    }
+}
+
 private struct PDFChartRepresentable: UIViewRepresentable {
     let songId: UUID
     let drawingKey: String
@@ -1894,12 +2054,15 @@ private struct PDFChartRepresentable: UIViewRepresentable {
     let showAnnotations: Bool
     let isEditingInk: Bool
     let invertColors: Bool
+    let scrollDirection: PdfScrollDirection
     let onClearManualScroll: () -> Void
+    let onNavigateSong: (Int) -> Void
 
-    final class Coordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate, PDFDocumentDelegate {
+    final class Coordinator: NSObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
         var loadedSongId: UUID?
         var loadedPDFByteCount: Int = 0
         var loadedInvertColors: Bool = false
+        var loadedScrollDirection: PdfScrollDirection = .vertical
         var lastScrolledArrangementSectionId: UUID?
         var lastManualScrollId: UUID?
         var songId: UUID
@@ -1907,21 +2070,83 @@ private struct PDFChartRepresentable: UIViewRepresentable {
         var showAnnotations: Bool
         var isEditingInk: Bool
         var invertColors: Bool
+        var scrollDirection: PdfScrollDirection
+        var onNavigateSong: (Int) -> Void
+        weak var pdfView: PDFView?
+        private var boundaryPanStartPageIndex: Int?
         var pageCanvases: [Int: PKCanvasView] = [:]
         var pageKeys: [ObjectIdentifier: String] = [:]
         var isReloadingCanvas = false
         let toolPicker = PKToolPicker()
 
-        init(songId: UUID, drawingKey: String, showAnnotations: Bool, isEditingInk: Bool, invertColors: Bool) {
+        init(
+            songId: UUID,
+            drawingKey: String,
+            showAnnotations: Bool,
+            isEditingInk: Bool,
+            invertColors: Bool,
+            scrollDirection: PdfScrollDirection,
+            onNavigateSong: @escaping (Int) -> Void
+        ) {
             self.songId = songId
             self.drawingKey = drawingKey
             self.showAnnotations = showAnnotations
             self.isEditingInk = isEditingInk
             self.invertColors = invertColors
+            self.scrollDirection = scrollDirection
+            self.onNavigateSong = onNavigateSong
         }
 
-        func classForPage() -> AnyClass {
-            invertColors ? InvertedPDFPage.self : PDFPage.self
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            scrollDirection == .horizontal && !isEditingInk
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc func handleBoundaryPan(_ gesture: UIPanGestureRecognizer) {
+            guard scrollDirection == .horizontal,
+                  !isEditingInk,
+                  let pdfView,
+                  let doc = pdfView.document,
+                  doc.pageCount > 0 else {
+                boundaryPanStartPageIndex = nil
+                return
+            }
+
+            switch gesture.state {
+            case .began:
+                boundaryPanStartPageIndex = pdfView.currentPage.flatMap { doc.index(for: $0) } ?? 0
+            case .ended:
+                defer { boundaryPanStartPageIndex = nil }
+                guard let startIdx = boundaryPanStartPageIndex,
+                      let currentPage = pdfView.currentPage else { return }
+                let currentIdx = doc.index(for: currentPage)
+                guard currentIdx == startIdx else { return }
+
+                let fitScale = pdfView.scaleFactorForSizeToFit
+                if fitScale > 0 && pdfView.scaleFactor > fitScale * 1.05 {
+                    return
+                }
+
+                let translation = gesture.translation(in: pdfView)
+                let velocity = gesture.velocity(in: pdfView)
+                guard abs(translation.x) > abs(translation.y) * 1.2,
+                      abs(translation.x) > 55 || abs(velocity.x) > 350 else {
+                    return
+                }
+
+                if translation.x < 0 && startIdx >= doc.pageCount - 1 {
+                    onNavigateSong(1)
+                } else if translation.x > 0 && startIdx == 0 {
+                    onNavigateSong(-1)
+                }
+            case .cancelled, .failed:
+                boundaryPanStartPageIndex = nil
+            default:
+                break
+            }
         }
 
         func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
@@ -1971,27 +2196,62 @@ private struct PDFChartRepresentable: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(songId: songId, drawingKey: drawingKey, showAnnotations: showAnnotations, isEditingInk: isEditingInk, invertColors: invertColors)
+        Coordinator(
+            songId: songId,
+            drawingKey: drawingKey,
+            showAnnotations: showAnnotations,
+            isEditingInk: isEditingInk,
+            invertColors: invertColors,
+            scrollDirection: scrollDirection,
+            onNavigateSong: onNavigateSong
+        )
     }
 
-    private func makeDocument(coordinator: Coordinator) -> PDFDocument? {
-        guard let doc = PDFDocument(data: pdfData) else { return nil }
-        doc.delegate = coordinator
-        return doc
+    private func makeDocument() -> PDFDocument? {
+        PDFDocumentCache.document(songId: songId, pdfData: pdfData, invertColors: invertColors)
+    }
+
+    private func applyScrollDirection(_ pdfView: PDFView, direction: PdfScrollDirection) {
+        switch direction {
+        case .horizontal:
+            pdfView.displayDirection = .horizontal
+            pdfView.displayMode = .singlePage
+            pdfView.usePageViewController(
+                true,
+                withViewOptions: [UIPageViewController.OptionsKey.interPageSpacing: 16]
+            )
+            pdfView.pageBreakMargins = .zero
+            pdfView.autoScales = true
+        case .vertical:
+            pdfView.usePageViewController(false, withViewOptions: nil)
+            pdfView.displayMode = .singlePageContinuous
+            pdfView.displayDirection = .vertical
+            pdfView.pageBreakMargins = .zero
+            pdfView.autoScales = true
+        }
     }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
-        view.autoScales = true
-        view.displayMode = .singlePageContinuous
-        view.displayDirection = .vertical
+        applyScrollDirection(view, direction: scrollDirection)
         view.backgroundColor = invertColors ? .black : .clear
+        view.pageShadowsEnabled = !invertColors
         view.pageOverlayViewProvider = context.coordinator
         view.isInMarkupMode = showAnnotations && isEditingInk
-        view.document = makeDocument(coordinator: context.coordinator)
+        view.document = makeDocument()
+        view.autoScales = true
+        let boundaryPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleBoundaryPan(_:))
+        )
+        boundaryPan.cancelsTouchesInView = false
+        boundaryPan.delegate = context.coordinator
+        view.addGestureRecognizer(boundaryPan)
+        context.coordinator.pdfView = view
         context.coordinator.loadedSongId = songId
         context.coordinator.loadedPDFByteCount = pdfData.count
         context.coordinator.loadedInvertColors = invertColors
+        context.coordinator.loadedScrollDirection = scrollDirection
         return view
     }
 
@@ -2001,10 +2261,26 @@ private struct PDFChartRepresentable: UIViewRepresentable {
         coordinator.showAnnotations = showAnnotations
         coordinator.isEditingInk = isEditingInk
         coordinator.invertColors = invertColors
+        coordinator.scrollDirection = scrollDirection
+        coordinator.onNavigateSong = onNavigateSong
 
         let desiredBg: UIColor = invertColors ? .black : .clear
         if pdfView.backgroundColor != desiredBg {
             pdfView.backgroundColor = desiredBg
+        }
+        if pdfView.pageShadowsEnabled != !invertColors {
+            pdfView.pageShadowsEnabled = !invertColors
+        }
+
+        if coordinator.loadedScrollDirection != scrollDirection {
+            let preservedPageIndex = pdfView.currentPage.flatMap { pdfView.document?.index(for: $0) }
+            applyScrollDirection(pdfView, direction: scrollDirection)
+            pdfView.pageOverlayViewProvider = coordinator
+            pdfView.autoScales = true
+            coordinator.loadedScrollDirection = scrollDirection
+            if let idx = preservedPageIndex, let page = pdfView.document?.page(at: idx) {
+                pdfView.go(to: page)
+            }
         }
 
         let drawingKeyChanged = coordinator.drawingKey != drawingKey
@@ -2019,8 +2295,9 @@ private struct PDFChartRepresentable: UIViewRepresentable {
                 : nil
             coordinator.pageCanvases.removeAll()
             coordinator.pageKeys.removeAll()
-            let newDoc = makeDocument(coordinator: coordinator)
+            let newDoc = makeDocument()
             pdfView.document = newDoc
+            pdfView.autoScales = true
             coordinator.loadedSongId = songId
             coordinator.loadedPDFByteCount = pdfData.count
             coordinator.loadedInvertColors = invertColors

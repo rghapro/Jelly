@@ -130,6 +130,11 @@ public final class JellySyncClient: ObservableObject {
     @Published public private(set) var loopedSectionId: UUID? = nil
 
     public let transportClock = JellyTransportClock()
+    public let practiceStore = PracticeAudioStore.shared
+    public let practiceEngine = PracticeAudioEngine()
+    @Published public var isPracticeMixerOpen: Bool = false
+    @Published public private(set) var practiceDownloadState: PracticeDownloadState = .idle
+    @Published public private(set) var activePracticeSetlistId: UUID? = nil
     @Published public private(set) var liveKey: String = ""
     @Published public private(set) var liveBPM: Double = 0
     @Published public private(set) var liveTimeSignature: String = "4/4"
@@ -169,6 +174,13 @@ public final class JellySyncClient: ObservableObject {
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
         config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+    private let practiceSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config)
     }()
 
@@ -224,6 +236,161 @@ public final class JellySyncClient: ObservableObject {
             }
             applySongMetadataDefaults()
         }
+        setupPracticeEngineCallbacks()
+    }
+
+    public var isPracticeModeActive: Bool {
+        guard stageSource != .live, let setlistId = activePracticeSetlistId else { return false }
+        return practiceStore.hasPracticeAudio(forSetlistId: setlistId)
+    }
+
+    private func setupPracticeEngineCallbacks() {
+        practiceEngine.onPlaybackUpdate = { [weak self] time, playing in
+            self?.handlePracticePlaybackUpdate(time: time, isPlaying: playing)
+        }
+    }
+
+    private func handlePracticePlaybackUpdate(time: TimeInterval, isPlaying: Bool) {
+        guard isPracticeModeActive, let song = currentViewedSong else { return }
+
+        if transportClock.isPlaying != isPlaying {
+            transportClock.isPlaying = isPlaying
+        }
+
+        let speed = practiceEngine.mixState.playbackSpeed
+        let baseBPM = (practiceEngine.loadedSongManifest?.bpm ?? song.bpm) > 20
+            ? (practiceEngine.loadedSongManifest?.bpm ?? song.bpm)
+            : song.bpm
+        let effectiveBPM = max(20, baseBPM * speed)
+        if abs(liveBPM - effectiveBPM) > 0.01 { liveBPM = effectiveBPM }
+        transportClock.bpm = effectiveBPM
+        transportClock.playbackRate = speed
+
+        if let manifest = practiceEngine.loadedSongManifest {
+            if let activeKeyPoint = manifest.keyChanges.last(where: { time + 0.02 >= $0.time }) {
+                if liveKey != activeKeyPoint.effectiveKey {
+                    liveKey = activeKeyPoint.effectiveKey
+                }
+            } else if liveKey != manifest.effectiveKey {
+                liveKey = manifest.effectiveKey
+            }
+
+            let nextTSNum: Int
+            let nextTSDen: Int
+            if let activeTS = manifest.timeSignatureChanges.last(where: { time + 0.02 >= $0.time }) {
+                nextTSNum = max(1, activeTS.numerator)
+                nextTSDen = max(1, activeTS.denominator)
+            } else {
+                nextTSNum = max(1, manifest.timeSignatureNumerator)
+                nextTSDen = max(1, manifest.timeSignatureDenominator)
+            }
+            liveTimeSignatureNumerator = nextTSNum
+            liveTimeSignatureDenominator = nextTSDen
+            let nextTSString = "\(nextTSNum)/\(nextTSDen)"
+            if liveTimeSignature != nextTSString { liveTimeSignature = nextTSString }
+            transportClock.timeSignatureNumerator = nextTSNum
+            transportClock.timeSignatureDenominator = nextTSDen
+        }
+
+        let nextLooping = practiceEngine.isLoopingSection
+        if isLoopActive != nextLooping { isLoopActive = nextLooping }
+        let nextLoopMode = nextLooping ? "infinite" : "none"
+        if loopMode != nextLoopMode { loopMode = nextLoopMode }
+        let nextLoopedId = practiceEngine.activeLoopSection?.id
+        if loopedSectionId != nextLoopedId { loopedSectionId = nextLoopedId }
+
+        let sections = song.sections
+        let activeIdx = sections.firstIndex { sec in
+            guard let start = sec.startTime, let end = sec.endTime else { return false }
+            return time >= start && time < end
+        }
+        if let activeIdx {
+            let newActiveId = sections[activeIdx].id
+            let newNextId = (activeIdx + 1 < sections.count) ? sections[activeIdx + 1].id : nil
+            if activeSectionId != newActiveId { activeSectionId = newActiveId }
+            if nextSectionId != newNextId { nextSectionId = newNextId }
+        } else if let first = sections.first, time < (first.startTime ?? 0) {
+            if activeSectionId != nil { activeSectionId = nil }
+            if nextSectionId != first.id { nextSectionId = first.id }
+        }
+
+        let activeSection = activeIdx.map { sections[$0] }
+        let (newBar, newBeat) = computePracticeBarBeat(
+            at: time,
+            baseBPM: baseBPM,
+            manifest: practiceEngine.loadedSongManifest,
+            activeSection: activeSection
+        )
+        if transportClock.bar != newBar { transportClock.bar = newBar }
+        if transportClock.beat != newBeat {
+            transportClock.beat = newBeat
+            transportClock.lastBeatDate = Date()
+        }
+        let now = Date()
+        if !isPlaying
+            || transportClock.songTimeAnchorDate == .distantPast
+            || abs(time - transportClock.currentEstimatedSongTime(at: now)) > 0.15 {
+            transportClock.syncTransportTime(time, at: now)
+        }
+        updateSectionBarProgress()
+    }
+
+    private func computePracticeBarBeat(
+        at time: TimeInterval,
+        baseBPM: Double,
+        manifest: PracticeSongManifest?,
+        activeSection: ArrangementSectionRef?
+    ) -> (bar: Int, beat: Int) {
+        let safeBPM = max(20.0, baseBPM)
+        let initNum = max(1, manifest?.timeSignatureNumerator ?? liveTimeSignatureNumerator)
+        let initDen = max(1, manifest?.timeSignatureDenominator ?? liveTimeSignatureDenominator)
+        let sortedChanges = (manifest?.timeSignatureChanges ?? []).sorted { $0.time < $1.time }
+
+        var segStart: TimeInterval = 0.0
+        var accumulatedBars: Int = 0
+        var segNum = initNum
+        var segDen = initDen
+
+        if let sec = activeSection,
+           let startBar = sec.startBar, startBar > 0,
+           let startTime = sec.startTime, startTime >= 0 {
+            segStart = startTime
+            accumulatedBars = startBar - 1
+            if let activeAtStart = sortedChanges.last(where: { $0.time <= startTime + 0.02 }) {
+                segNum = max(1, activeAtStart.numerator)
+                segDen = max(1, activeAtStart.denominator)
+            }
+        }
+
+        for change in sortedChanges where change.time > segStart + 0.02 && change.time <= time + 0.02 {
+            let beatDur = (60.0 / safeBPM) * (4.0 / Double(max(1, segDen)))
+            let barDur = beatDur * Double(max(1, segNum))
+            if barDur > 0 {
+                accumulatedBars += max(0, Int(((change.time - segStart) / barDur).rounded()))
+            }
+            segStart = change.time
+            segNum = max(1, change.numerator)
+            segDen = max(1, change.denominator)
+        }
+
+        let beatDur = (60.0 / safeBPM) * (4.0 / Double(max(1, segDen)))
+        let elapsedInSeg = max(0.0, time - segStart)
+        let beatsInSeg = beatDur > 0 ? max(0, Int(((elapsedInSeg + 0.01) / beatDur).rounded(.down))) : 0
+        let bar = accumulatedBars + (beatsInSeg / max(1, segNum)) + 1
+        let beat = (beatsInSeg % max(1, segNum)) + 1
+        return (bar, beat)
+    }
+
+    private func loadPracticeAudioForCurrentSongIfAvailable() {
+        guard stageSource != .live,
+              let setlistId = activePracticeSetlistId,
+              let song = currentViewedSong,
+              let manifest = practiceStore.manifest(forSetlistId: setlistId),
+              let songManifest = manifest.songManifest(for: song.songId) else {
+            practiceEngine.stopAndUnload()
+            return
+        }
+        practiceEngine.loadSong(setlistId: setlistId, manifest: songManifest, sections: song.sections)
     }
 
     public var currentViewedSong: ChartSetlistSongSummary? {
@@ -454,6 +621,7 @@ public final class JellySyncClient: ObservableObject {
             }
             applySongMetadataDefaults()
         }
+        setupPracticeEngineCallbacks()
     }
 
     public var canReconnectLastHost: Bool {
@@ -503,6 +671,9 @@ public final class JellySyncClient: ObservableObject {
     }
 
     public func connect(host: String, port: UInt16, displayName: String? = nil, passcode: String? = nil) {
+        practiceEngine.stopAndUnload()
+        isPracticeMixerOpen = false
+        activePracticeSetlistId = nil
         disconnect(clearReconnect: true)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {
@@ -567,9 +738,16 @@ public final class JellySyncClient: ObservableObject {
             stopLocalClock()
         }
         applySongMetadataDefaults()
+        if isPracticeModeActive {
+            loadPracticeAudioForCurrentSongIfAvailable()
+        }
     }
 
     public func returnToLive() {
+        practiceEngine.stopAndUnload()
+        transportClock.playbackRate = 1.0
+        isPracticeMixerOpen = false
+        activePracticeSetlistId = nil
         predictiveNextSongId = nil
         if stageSource != .live {
             stageSource = .live
@@ -615,7 +793,9 @@ public final class JellySyncClient: ObservableObject {
         stopLocalClock()
         isFollowingLive = false
         stageSource = .localSet(localSetlist.id)
-        let built = libraryStore.makeSetlistResponse(for: localSetlist)
+        let hasPracticeAudio = practiceStore.hasPracticeAudio(forSetlistId: localSetlist.id)
+        let practiceManifest = hasPracticeAudio ? practiceStore.manifest(forSetlistId: localSetlist.id) : nil
+        let built = libraryStore.makeSetlistResponse(for: localSetlist, practiceManifest: practiceManifest)
         self.setlist = built.response
         for (id, chart) in built.charts { self.chartsBySongId[id] = chart }
         for (id, pdf) in built.pdfs { self.pdfsBySongId[id] = pdf }
@@ -627,6 +807,14 @@ public final class JellySyncClient: ObservableObject {
         self.enqueuedSectionId = nil
         self.enqueuedSectionName = nil
         applySongMetadataDefaults()
+        if hasPracticeAudio {
+            self.activePracticeSetlistId = localSetlist.id
+            loadPracticeAudioForCurrentSongIfAvailable()
+        } else {
+            self.activePracticeSetlistId = nil
+            practiceEngine.stopAndUnload()
+            isPracticeMixerOpen = false
+        }
     }
 
     public func openCloudSetlist(_ entry: JellyCloudSetlistIndexEntry, initialIndex: Int = 0) async throws {
@@ -702,7 +890,7 @@ public final class JellySyncClient: ObservableObject {
     public func saveCloudSetCopyToMySets(_ entry: JellyCloudSetlistIndexEntry) async throws -> LocalSetlist {
         let loaded = try await cloudSync.loadCloudSetlistBundle(entry)
         loadedCloudBundles[entry.setlistId] = loaded
-        var songIds: [UUID] = []
+        var items: [LocalSetlistItem] = []
         for summary in loaded.bundle.songs {
             if let chart = loaded.bundle.charts[summary.songId.uuidString] {
                 let saved = libraryStore.upsertSong(
@@ -711,10 +899,15 @@ public final class JellySyncClient: ObservableObject {
                     pdfData: loaded.pdfsBySongId[summary.songId],
                     source: .cloudSync
                 )
-                songIds.append(saved.id)
+                let trimmedKey = summary.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                items.append(LocalSetlistItem(
+                    librarySongId: saved.id,
+                    overrideKey: trimmedKey.isEmpty ? nil : trimmedKey,
+                    overrideBpm: summary.bpm > 0 ? summary.bpm : nil
+                ))
             }
         }
-        return libraryStore.createSetlist(name: entry.setlistName, songIds: songIds)
+        return libraryStore.createSetlist(name: entry.setlistName, items: items)
     }
 
     @discardableResult
@@ -731,20 +924,38 @@ public final class JellySyncClient: ObservableObject {
     @discardableResult
     public func saveLiveSetToLibrary() -> LocalSetlist? {
         guard let sourceSet = liveSessionSetlist ?? setlist else { return nil }
-        var songIds: [UUID] = []
+        var items: [LocalSetlistItem] = []
         for summary in sourceSet.songs {
             if let entry = saveLiveSongToLibrary(summary) {
-                songIds.append(entry.id)
+                let trimmedKey = summary.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                items.append(LocalSetlistItem(
+                    librarySongId: entry.id,
+                    overrideKey: trimmedKey.isEmpty ? nil : trimmedKey,
+                    overrideBpm: summary.bpm > 0 ? summary.bpm : nil
+                ))
             }
         }
-        guard !songIds.isEmpty else { return nil }
-        return libraryStore.createSetlist(name: sourceSet.setlistName, songIds: songIds)
+        guard !items.isEmpty else { return nil }
+        return libraryStore.createSetlist(name: sourceSet.setlistName, items: items)
     }
 
     public func importFilesToLibrary(from urls: [URL]) throws {
         var lastSetlist: LocalSetlist?
         var lastSong: LibrarySongEntry?
         for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if ext == "jellypractice" {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let (bundle, manifest) = try practiceStore.importJellyPracticeArchive(from: url)
+                let savedSet = saveBundleToLibrary(
+                    bundle,
+                    preservingSetlistId: manifest.setlistId,
+                    practiceManifest: manifest
+                )
+                lastSetlist = savedSet
+                continue
+            }
             let result = try libraryStore.importFile(from: url)
             if let s = result.setlist { lastSetlist = s }
             if let song = result.songs.last { lastSong = song }
@@ -753,6 +964,239 @@ public final class JellySyncClient: ObservableObject {
             openLocalSetlist(lastSetlist)
         } else if let lastSong {
             openLibrarySong(lastSong)
+        }
+    }
+
+    @discardableResult
+    public func saveBundleToLibrary(
+        _ bundle: JellySetlistBundle,
+        preservingSetlistId setlistId: UUID? = nil,
+        practiceManifest: PracticeSetManifest? = nil
+    ) -> LocalSetlist {
+        var items: [LocalSetlistItem] = []
+        for summary in bundle.songs {
+            if let chart = bundle.charts[summary.songId.uuidString] {
+                let saved = libraryStore.upsertSong(
+                    from: summary,
+                    chart: chart,
+                    pdfData: nil,
+                    source: .imported
+                )
+                let manifestSong = practiceManifest?.songManifest(for: summary.songId)
+                    ?? practiceManifest?.songs.first(where: { $0.title.caseInsensitiveCompare(summary.title) == .orderedSame })
+                let manifestKey = manifestSong?.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summaryKey = summary.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedKey = (manifestKey?.isEmpty == false) ? manifestKey! : (summaryKey.isEmpty ? nil : summaryKey)
+                let resolvedBpm: Double? = {
+                    if let mb = manifestSong?.bpm, mb > 0 { return mb }
+                    if summary.bpm > 0 { return summary.bpm }
+                    return nil
+                }()
+                items.append(LocalSetlistItem(
+                    librarySongId: saved.id,
+                    overrideKey: resolvedKey,
+                    overrideBpm: resolvedBpm
+                ))
+            }
+        }
+        return libraryStore.createSetlist(
+            id: setlistId ?? bundle.setlistId,
+            name: bundle.setlistName,
+            items: items
+        )
+    }
+
+    public func downloadCurrentLiveSetForPractice() async {
+        guard connectionState.isConnected,
+              let sourceSet = liveSessionSetlist ?? setlist else {
+            practiceDownloadState = .failed("Connect to PeanutButter first.")
+            return
+        }
+
+        practiceDownloadState = .preparing("Preparing stems on PeanutButter…")
+        do {
+            guard var prepReq = makeHTTPRequest(path: "/api/charts/practice/prepare") else {
+                practiceDownloadState = .failed("Invalid host configuration.")
+                return
+            }
+            prepReq.httpMethod = "POST"
+            let (prepData, prepResp) = try await session.data(for: prepReq)
+            guard let http = prepResp as? HTTPURLResponse, http.statusCode == 200 else {
+                practiceDownloadState = .failed("PeanutButter does not support Practice export yet.")
+                return
+            }
+
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            var status = try decoder.decode(PracticePrepareStatus.self, from: prepData)
+
+            var prepPollCount = 0
+            while (status.status == "preparing" || status.status == "idle") && prepPollCount < 600 {
+                prepPollCount += 1
+                if status.status == "idle" || status.totalSongs == 0 {
+                    practiceDownloadState = .preparing("Preparing stems on PeanutButter…")
+                } else {
+                    let songLabel = status.currentSongTitle ?? "song \(status.completedSongs + 1)/\(max(1, status.totalSongs))"
+                    practiceDownloadState = .preparing("Baking \(songLabel) (\(status.completedSongs)/\(max(1, status.totalSongs)))…")
+                }
+                try await Task.sleep(nanoseconds: 750_000_000)
+                guard var pollReq = makeHTTPRequest(path: "/api/charts/practice/prepare") else { break }
+                pollReq.httpMethod = "POST"
+                let (pData, _) = try await session.data(for: pollReq)
+                status = try decoder.decode(PracticePrepareStatus.self, from: pData)
+            }
+
+            if status.status == "error" {
+                practiceDownloadState = .failed(status.errorMessage ?? "Failed to bake stems.")
+                return
+            }
+
+            guard let manReq = makeHTTPRequest(path: "/api/charts/practice/manifest") else { return }
+            var manifest: PracticeSetManifest?
+            for _ in 0..<600 {
+                let (manData, manResp) = try await session.data(for: manReq)
+                guard let manHttp = manResp as? HTTPURLResponse else {
+                    practiceDownloadState = .failed("Could not fetch practice manifest.")
+                    return
+                }
+                if manHttp.statusCode == 200 {
+                    manifest = try decoder.decode(PracticeSetManifest.self, from: manData)
+                    break
+                } else if manHttp.statusCode == 202 {
+                    if let acceptedStatus = try? decoder.decode(PracticePrepareStatus.self, from: manData) {
+                        if acceptedStatus.status == "error" {
+                            practiceDownloadState = .failed(acceptedStatus.errorMessage ?? "Failed to bake stems.")
+                            return
+                        }
+                        if acceptedStatus.totalSongs > 0 {
+                            let songLabel = acceptedStatus.currentSongTitle ?? "song \(acceptedStatus.completedSongs + 1)/\(max(1, acceptedStatus.totalSongs))"
+                            practiceDownloadState = .preparing("Baking \(songLabel) (\(acceptedStatus.completedSongs)/\(max(1, acceptedStatus.totalSongs)))…")
+                        } else {
+                            practiceDownloadState = .preparing("Preparing stems on PeanutButter…")
+                        }
+                    }
+                    try await Task.sleep(nanoseconds: 750_000_000)
+                } else {
+                    practiceDownloadState = .failed("Could not fetch practice manifest (HTTP \(manHttp.statusCode)).")
+                    return
+                }
+            }
+            guard let manifest else {
+                practiceDownloadState = .failed("Timed out waiting for practice manifest.")
+                return
+            }
+
+            struct StemDownloadSpec: Sendable {
+                let songTitle: String
+                let stemName: String
+                let request: URLRequest
+                let destURL: URL
+                let expectedSize: Int64?
+            }
+
+            var downloadSpecs: [StemDownloadSpec] = []
+            for song in manifest.songs {
+                for stem in song.stems {
+                    guard let stemReq = makeHTTPRequest(path: "/api/charts/practice/song/\(song.songId.uuidString)/stem/\(stem.id)") else {
+                        continue
+                    }
+                    let destURL = practiceStore.stemFileURL(
+                        setlistId: manifest.setlistId,
+                        songId: song.songId,
+                        stemId: stem.id
+                    )
+                    downloadSpecs.append(StemDownloadSpec(
+                        songTitle: song.title,
+                        stemName: stem.name,
+                        request: stemReq,
+                        destURL: destURL,
+                        expectedSize: stem.fileSizeBytes
+                    ))
+                }
+            }
+
+            let totalStems = max(1, downloadSpecs.count)
+            var completedStems = 0
+            practiceDownloadState = .downloading(
+                progress: 0,
+                detail: "Downloading \(downloadSpecs.count) stems…"
+            )
+
+            let downloadSession = self.practiceSession
+            let downloadOne: @Sendable (StemDownloadSpec) async throws -> (String, String) = { spec in
+                let fm = FileManager.default
+                if let expected = spec.expectedSize, expected > 0,
+                   let attrs = try? fm.attributesOfItem(atPath: spec.destURL.path),
+                   let existingSize = (attrs[.size] as? NSNumber)?.int64Value,
+                   existingSize == expected {
+                    return (spec.songTitle, spec.stemName)
+                }
+                let (tmpURL, stemResp) = try await downloadSession.download(for: spec.request)
+                if let sHttp = stemResp as? HTTPURLResponse, sHttp.statusCode == 200 {
+                    try fm.createDirectory(at: spec.destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: spec.destURL.path) {
+                        try? fm.removeItem(at: spec.destURL)
+                    }
+                    try fm.moveItem(at: tmpURL, to: spec.destURL)
+                } else {
+                    try? fm.removeItem(at: tmpURL)
+                }
+                return (spec.songTitle, spec.stemName)
+            }
+
+            try await withThrowingTaskGroup(of: (String, String).self) { group in
+                var nextIndex = 0
+                let initialLimit = min(4, downloadSpecs.count)
+                while nextIndex < initialLimit {
+                    let spec = downloadSpecs[nextIndex]
+                    nextIndex += 1
+                    group.addTask { try await downloadOne(spec) }
+                }
+
+                for try await (songTitle, stemName) in group {
+                    completedStems += 1
+                    let progress = Double(completedStems) / Double(totalStems)
+                    practiceDownloadState = .downloading(
+                        progress: progress,
+                        detail: "Downloading \(songTitle) — \(stemName) (\(completedStems)/\(totalStems))"
+                    )
+                    if nextIndex < downloadSpecs.count {
+                        let spec = downloadSpecs[nextIndex]
+                        nextIndex += 1
+                        group.addTask { try await downloadOne(spec) }
+                    }
+                }
+            }
+
+            try practiceStore.saveManifest(manifest)
+
+            var items: [LocalSetlistItem] = []
+            for summary in sourceSet.songs {
+                if let entry = saveLiveSongToLibrary(summary) {
+                    let manifestSong = manifest.songManifest(for: summary.songId)
+                        ?? manifest.songs.first(where: { $0.title.caseInsensitiveCompare(summary.title) == .orderedSame })
+                    let manifestKey = manifestSong?.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let summaryKey = summary.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedKey = (manifestKey?.isEmpty == false) ? manifestKey! : (summaryKey.isEmpty ? nil : summaryKey)
+                    let resolvedBpm: Double? = {
+                        if let mb = manifestSong?.bpm, mb > 0 { return mb }
+                        if summary.bpm > 0 { return summary.bpm }
+                        return nil
+                    }()
+                    items.append(LocalSetlistItem(
+                        librarySongId: entry.id,
+                        overrideKey: resolvedKey,
+                        overrideBpm: resolvedBpm
+                    ))
+                }
+            }
+            if !items.isEmpty {
+                _ = libraryStore.createSetlist(id: manifest.setlistId, name: manifest.setlistName, items: items)
+            }
+
+            practiceDownloadState = .completed("Saved \"\(manifest.setlistName)\" for Practice!")
+        } catch {
+            practiceDownloadState = .failed(error.localizedDescription)
         }
     }
 
@@ -1494,8 +1938,7 @@ public final class JellySyncClient: ObservableObject {
 
     private func updateSectionBarProgress() {
         guard transportClock.isPlaying,
-              isFollowingLive,
-              stageSource == .live,
+              ((isFollowingLive && stageSource == .live) || isPracticeModeActive),
               let song = currentViewedSong,
               let secId = activeSectionId,
               let sec = song.sections.first(where: { $0.id == secId }) else {
@@ -1532,7 +1975,10 @@ public final class JellySyncClient: ObservableObject {
             guard barSec > 0 else { return }
 
             totalBars = max(1, Int(((end - start) / barSec).rounded()))
-            if let anchor = clockAnchor, anchor.songId == song.songId {
+            if isPracticeModeActive {
+                let elapsedInSection = max(0.0, practiceEngine.currentTime - start)
+                currentSecBar = max(1, min(totalBars, Int(floor((elapsedInSection + 0.08) / barSec)) + 1))
+            } else if let anchor = clockAnchor, anchor.songId == song.songId {
                 let d = anchor.receivedAt.duration(to: .now)
                 let elapsed = max(0.0, Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18)
                 let estimatedTime = anchor.currentTime + elapsed

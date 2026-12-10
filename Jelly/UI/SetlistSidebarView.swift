@@ -280,6 +280,36 @@ struct SetlistSidebarView: View {
                     Label("Save Set to Library", systemImage: "folder.badge.plus")
                 }
 
+                if syncClient.connectionState.isConnected {
+                    Button {
+                        Task { await syncClient.downloadCurrentLiveSetForPractice() }
+                    } label: {
+                        Label("Download Set for Practice (LAN)", systemImage: "arrow.down.circle")
+                            .foregroundStyle(.teal)
+                    }
+                    .disabled(syncClient.practiceDownloadState.isActive)
+
+                    switch syncClient.practiceDownloadState {
+                    case .preparing(let msg):
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(msg).font(.caption).foregroundStyle(.secondary)
+                        }
+                    case .downloading(let progress, let detail):
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: progress)
+                                .tint(.teal)
+                            Text(detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    case .completed(let msg):
+                        Text(msg).font(.caption).foregroundStyle(.teal)
+                    case .failed(let msg):
+                        Text(msg).font(.caption).foregroundStyle(.red)
+                    case .idle:
+                        EmptyView()
+                    }
+                }
+
                 if !syncClient.connectionState.isConnected {
                     Button(role: .destructive) {
                         isClearCacheConfirmPresented = true
@@ -303,7 +333,7 @@ struct SetlistSidebarView: View {
 
         Section {
             Button(action: onImportOffline) {
-                Label("Import Offline (.jellyset / ChordPro)...", systemImage: "square.and.arrow.down")
+                Label("Import .jellypractice / .jellyset…", systemImage: "square.and.arrow.down")
             }
         }
     }
@@ -319,7 +349,7 @@ struct SetlistSidebarView: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 Button(action: onImportOffline) {
-                    Label("Import .jellyset / Charts…", systemImage: "square.and.arrow.down")
+                    Label("Import .jellypractice / .jellyset…", systemImage: "square.and.arrow.down")
                         .font(.subheadline)
                 }
                 Text("Link iCloud Drive / OneDrive to sync upcoming sets automatically, or open any .jellyset in the Google Drive app → Share → Jelly.")
@@ -484,10 +514,24 @@ struct SetlistSidebarView: View {
                             syncClient.openLocalSetlist(localSet, initialIndex: 0)
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(localSet.name)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                Text("\(localSet.items.count) \(localSet.items.count == 1 ? "song" : "songs")")
+                                HStack(spacing: 6) {
+                                    Text(localSet.name)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    if syncClient.practiceStore.hasPracticeAudio(forSetlistId: localSet.id) {
+                                        Text("PRACTICE")
+                                            .font(.caption2.weight(.black))
+                                            .foregroundStyle(.teal)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.teal.opacity(0.16))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    }
+                                }
+                                let usage = syncClient.practiceStore.hasPracticeAudio(forSetlistId: localSet.id)
+                                    ? " • \(syncClient.practiceStore.formattedDiskUsage(forSetlistId: localSet.id))"
+                                    : ""
+                                Text("\(localSet.items.count) \(localSet.items.count == 1 ? "song" : "songs")\(usage)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -506,8 +550,37 @@ struct SetlistSidebarView: View {
                         .buttonStyle(.plain)
                     }
                     .listRowBackground(isOpenSet ? Color.accentColor.opacity(0.14) : nil)
+                    .contextMenu {
+                        if syncClient.practiceStore.hasPracticeAudio(forSetlistId: localSet.id) {
+                            Button(role: .destructive) {
+                                if syncClient.activePracticeSetlistId == localSet.id {
+                                    syncClient.practiceEngine.stopAndUnload()
+                                    syncClient.isPracticeMixerOpen = false
+                                }
+                                syncClient.practiceStore.deletePracticeAudio(forSetlistId: localSet.id)
+                                showBanner("Cleared Practice Audio for \"\(localSet.name)\"")
+                            } label: {
+                                Label("Clear Practice Audio", systemImage: "waveform.slash")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            if syncClient.activePracticeSetlistId == localSet.id {
+                                syncClient.practiceEngine.stopAndUnload()
+                                syncClient.isPracticeMixerOpen = false
+                            }
+                            syncClient.practiceStore.deletePracticeAudio(forSetlistId: localSet.id)
+                            libraryStore.deleteSetlist(localSet.id)
+                        } label: {
+                            Label("Delete Set", systemImage: "trash")
+                        }
+                    }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
+                            if syncClient.activePracticeSetlistId == localSet.id {
+                                syncClient.practiceEngine.stopAndUnload()
+                                syncClient.isPracticeMixerOpen = false
+                            }
+                            syncClient.practiceStore.deletePracticeAudio(forSetlistId: localSet.id)
                             libraryStore.deleteSetlist(localSet.id)
                         } label: {
                             Label("Delete", systemImage: "trash")
@@ -515,9 +588,24 @@ struct SetlistSidebarView: View {
                     }
 
                     if isOpenSet {
+                        let practiceManifest = syncClient.practiceStore.hasPracticeAudio(forSetlistId: localSet.id)
+                            ? syncClient.practiceStore.manifest(forSetlistId: localSet.id)
+                            : nil
                         ForEach(Array(localSet.items.enumerated()), id: \.element.id) { idx, item in
                             if let entry = libraryStore.song(withId: item.librarySongId) {
                                 let isSelected = syncClient.viewedSongIndex == idx
+                                let practiceSong = practiceManifest?.songManifest(for: entry.id)
+                                    ?? practiceManifest?.songs.first(where: { $0.title.caseInsensitiveCompare(entry.title) == .orderedSame })
+                                let itemKey = item.overrideKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let manifestKey = practiceSong?.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let displayKey = (itemKey?.isEmpty == false)
+                                    ? itemKey!
+                                    : ((manifestKey?.isEmpty == false) ? manifestKey! : entry.baseKey)
+                                let displayBpm: Double = {
+                                    if let ob = item.overrideBpm, ob > 0 { return ob }
+                                    if let mb = practiceSong?.bpm, mb > 0 { return mb }
+                                    return entry.bpm
+                                }()
                                 Button {
                                     syncClient.openLocalSetlist(localSet, initialIndex: idx)
                                 } label: {
@@ -530,7 +618,7 @@ struct SetlistSidebarView: View {
                                             Text(entry.title)
                                                 .font(.body.weight(isSelected ? .bold : .regular))
                                                 .foregroundStyle(.primary)
-                                            Text("Key \(item.overrideKey ?? entry.baseKey) • \(JellySyncClient.formatBPM(item.overrideBpm ?? entry.bpm)) BPM")
+                                            Text("Key \(displayKey) • \(JellySyncClient.formatBPM(displayBpm)) BPM")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }

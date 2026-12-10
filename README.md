@@ -1,4 +1,8 @@
-# Jelly
+<p align="center">
+  <img src="Jelly/Assets.xcassets/AppIcon.appiconset/AppIcon.png" alt="Jelly App Icon" width="128" height="128" />
+</p>
+
+<h1 align="center">Jelly</h1>
 
 **Jelly** is the native iPadOS chord chart and sheet music companion app for **PeanutButter** (macOS multitrack workstation), powered by [JellyChartKit](https://github.com/rghapro/JellyChartKit). Looking for Android? See [Jelly for Android](https://github.com/rghapro/JellyAndroid).
 

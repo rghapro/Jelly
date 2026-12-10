@@ -256,12 +256,17 @@ public final class LibraryStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             let bundle = try decoder.decode(JellySetlistBundle.self, from: data)
             var importedEntries: [LibrarySongEntry] = []
-            var itemIds: [UUID] = []
+            var items: [LocalSetlistItem] = []
             for summary in bundle.songs {
                 if let chart = bundle.charts[summary.songId.uuidString] {
                     let entry = upsertSong(from: summary, chart: chart, pdfData: nil, source: .imported)
                     importedEntries.append(entry)
-                    itemIds.append(entry.id)
+                    let trimmedKey = summary.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    items.append(LocalSetlistItem(
+                        librarySongId: entry.id,
+                        overrideKey: trimmedKey.isEmpty ? nil : trimmedKey,
+                        overrideBpm: summary.bpm > 0 ? summary.bpm : nil
+                    ))
                 }
             }
             if let vCharts = bundle.variantCharts {
@@ -279,7 +284,6 @@ public final class LibraryStore: ObservableObject {
                     }
                 }
             }
-            let items = itemIds.map { LocalSetlistItem(librarySongId: $0) }
             let now = Date()
             if let idx = setlists.firstIndex(where: { $0.id == bundle.setlistId }) {
                 setlists[idx].name = bundle.setlistName
@@ -474,16 +478,26 @@ public final class LibraryStore: ObservableObject {
     // MARK: - Custom Sets
 
     @discardableResult
-    public func createSetlist(name: String, songIds: [UUID] = []) -> LocalSetlist {
+    public func createSetlist(id: UUID = UUID(), name: String, songIds: [UUID] = []) -> LocalSetlist {
+        createSetlist(
+            id: id,
+            name: name,
+            items: songIds.map { LocalSetlistItem(librarySongId: $0) }
+        )
+    }
+
+    @discardableResult
+    public func createSetlist(id: UUID = UUID(), name: String, items: [LocalSetlistItem]) -> LocalSetlist {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let now = Date()
-        let items = songIds.map { LocalSetlistItem(librarySongId: $0) }
         let setlist = LocalSetlist(
+            id: id,
             name: trimmed.isEmpty ? "Untitled Set" : trimmed,
             createdAt: now,
             updatedAt: now,
             items: items
         )
+        setlists.removeAll { $0.id == id }
         setlists.insert(setlist, at: 0)
         saveSetlists()
         return setlist
@@ -515,7 +529,8 @@ public final class LibraryStore: ObservableObject {
     // MARK: - Stage Response Builders & Export
 
     public func makeSetlistResponse(
-        for setlist: LocalSetlist
+        for setlist: LocalSetlist,
+        practiceManifest: PracticeSetManifest? = nil
     ) -> (response: ChartSetlistResponse, charts: [UUID: SongChart], pdfs: [UUID: Data], musicXmls: [UUID: Data]) {
         var summaries: [ChartSetlistSongSummary] = []
         var charts: [UUID: SongChart] = [:]
@@ -535,7 +550,20 @@ public final class LibraryStore: ObservableObject {
                 pdfs[entry.id] = pdf
             }
 
-            let effectiveKey = (item.overrideKey?.isEmpty == false) ? item.overrideKey! : entry.baseKey
+            let practiceSong = practiceManifest?.songManifest(for: entry.id)
+                ?? practiceManifest?.songs.first(where: { $0.title.caseInsensitiveCompare(entry.title) == .orderedSame })
+            let itemKey = item.overrideKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let manifestKey = practiceSong?.effectiveKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveKey: String = {
+                if let itemKey, !itemKey.isEmpty { return itemKey }
+                if let manifestKey, !manifestKey.isEmpty { return manifestKey }
+                return entry.baseKey
+            }()
+            let effectiveBpm: Double = {
+                if let overrideBpm = item.overrideBpm, overrideBpm > 0 { return overrideBpm }
+                if let manifestBpm = practiceSong?.bpm, manifestBpm > 0 { return manifestBpm }
+                return entry.bpm
+            }()
             let semitones: Int = {
                 guard let fromKey = MusicalKey(parsing: entry.baseKey),
                       let toKey = MusicalKey(parsing: effectiveKey) else {
@@ -553,7 +581,7 @@ public final class LibraryStore: ObservableObject {
                 sourceSongId: entry.sourceSongId,
                 title: entry.title,
                 artist: entry.artist,
-                bpm: item.overrideBpm ?? entry.bpm,
+                bpm: effectiveBpm,
                 originalKey: entry.baseKey,
                 effectiveKey: effectiveKey,
                 transposeSemitones: semitones,

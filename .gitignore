@@ -6,3 +6,4 @@ build/
 *.ipa
 *.dSYM.zip
 *.dSYM
+AppStore_*.png

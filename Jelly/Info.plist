@@ -72,6 +72,18 @@
 				<string>com.peanutbutter.jelly.chart</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Jelly Practice Bundle</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.peanutbutter.jelly.practice</string>
+			</array>
+		</dict>
 	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
@@ -113,6 +125,26 @@
 				</array>
 				<key>public.mime-type</key>
 				<string>application/json</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Jelly Practice Bundle</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.peanutbutter.jelly.practice</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>jellypractice</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/zip</string>
 			</dict>
 		</dict>
 	</array>
